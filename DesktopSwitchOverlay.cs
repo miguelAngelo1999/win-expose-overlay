@@ -15,6 +15,7 @@
 // desktops and slides them horizontally behind an opaque curtain so Windows' native
 // virtual-desktop animation never flashes through.
 
+using Microsoft.Win32;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -59,11 +60,102 @@ namespace WinExposeOverlay
 
         private volatile Session _session;
 
-        // LRU snapshot cache keyed by slot index. Owned on the STA thread.
-        private readonly Dictionary<int, SlotSnapshot> _slotSnapshots = new Dictionary<int, SlotSnapshot>();
+        // LRU snapshot cache keyed by desktop key string (GUID hex when the virtual
+        // desktop registry state is readable, else the fallback slot integer as text),
+        // so snapshots never drift onto the wrong desktop. Owned on the STA thread.
+        private readonly Dictionary<string, SlotSnapshot> _slotSnapshots = new Dictionary<string, SlotSnapshot>();
         private int _currentSlot;
         private int _cacheMonW;
         private int _cacheMonH;
+
+        // ---- Registry-backed virtual desktop state (read-only, best effort) ----
+
+        private static bool ReadVirtualDesktopState(out Guid currentId, out Guid[] allIds)
+        {
+            currentId = Guid.Empty;
+            allIds = null;
+            try
+            {
+                using (RegistryKey key = Registry.CurrentUser.OpenSubKey(
+                    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops"))
+                {
+                    if (key == null)
+                    {
+                        return false;
+                    }
+
+                    byte[] curBytes = key.GetValue("CurrentVirtualDesktop") as byte[];
+                    byte[] allBytes = key.GetValue("VirtualDesktopIDs") as byte[];
+                    if (curBytes == null || curBytes.Length != 16)
+                    {
+                        return false;
+                    }
+                    if (allBytes == null || allBytes.Length < 16 || (allBytes.Length % 16) != 0)
+                    {
+                        return false;
+                    }
+
+                    currentId = new Guid(curBytes);
+                    int count = allBytes.Length / 16;
+                    Guid[] ids = new Guid[count];
+                    byte[] tmp = new byte[16];
+                    for (int i = 0; i < count; i++)
+                    {
+                        Array.Copy(allBytes, i * 16, tmp, 0, 16);
+                        ids[i] = new Guid(tmp);
+                    }
+                    allIds = ids;
+                    return true;
+                }
+            }
+            catch (Exception)
+            {
+                currentId = Guid.Empty;
+                allIds = null;
+                return false;
+            }
+        }
+
+        // Resolve the stable cache key and edge availability for the current desktop.
+        // Returns the GUID hex key and whether left/right neighbours exist when the
+        // registry state is readable; otherwise falls back to the slot integer string
+        // and leaves both edges available (slot-counter behaviour).
+        private void ResolveDesktopKeyAndEdges(int slot, out string key, out string leftKey, out string rightKey, out bool hasLeft, out bool hasRight, out bool guidKnown, out Guid currentId)
+        {
+            Guid cur;
+            Guid[] all;
+            if (ReadVirtualDesktopState(out cur, out all) && all != null && all.Length > 0)
+            {
+                int idx = -1;
+                for (int i = 0; i < all.Length; i++)
+                {
+                    if (all[i] == cur)
+                    {
+                        idx = i;
+                        break;
+                    }
+                }
+                if (idx >= 0)
+                {
+                    key = cur.ToString("N");
+                    hasLeft = idx > 0;
+                    hasRight = idx < all.Length - 1;
+                    leftKey = hasLeft ? all[idx - 1].ToString("N") : null;
+                    rightKey = hasRight ? all[idx + 1].ToString("N") : null;
+                    guidKnown = true;
+                    currentId = cur;
+                    return;
+                }
+            }
+
+            key = slot.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            leftKey = (slot - 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            rightKey = (slot + 1).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            hasLeft = true;
+            hasRight = true;
+            guidKnown = false;
+            currentId = Guid.Empty;
+        }
 
         public DesktopSwitchOverlay(Action<string> log)
             : this(log, "WinExposeOverlay")
@@ -92,25 +184,24 @@ namespace WinExposeOverlay
             if (double.IsNaN(p) || double.IsInfinity(p)) p = 0.0;
             if (double.IsNaN(v) || double.IsInfinity(v)) v = 0.0;
 
-            // A hard flick commits in its own direction unless the finger is
-            // currently parked in the opposing ambiguous band: below the opposite
-            // commit threshold yet past the small reversal deadzone. Outside that
-            // band (including a drag that already crossed the opposite commit line)
-            // the flick wins, so a hard left flick overrides a modest right drag.
-            const double FlickDeadzone = 0.15;
-            if (v >= FlickVelocity && !(p < -FlickDeadzone && p > -CommitDistance))
-            {
-                return 1;
-            }
-            if (v <= -FlickVelocity && !(p > FlickDeadzone && p < CommitDistance))
-            {
-                return -1;
-            }
+            // macOS feel: a committed drag (past CommitDistance) holds its direction
+            // unless the finger is flicking hard the OTHER way (>= 1.4x FlickVelocity),
+            // in which case the gesture cancels to 0 rather than flipping to the
+            // opposite desktop. A plain flick past FlickVelocity commits in its own
+            // direction when the drag has not already committed the opposite way.
             if (p >= CommitDistance)
             {
-                return 1;
+                return v <= -FlickVelocity * 1.4 ? 0 : 1;
             }
             if (p <= -CommitDistance)
+            {
+                return v >= FlickVelocity * 1.4 ? 0 : -1;
+            }
+            if (v >= FlickVelocity)
+            {
+                return 1;
+            }
+            if (v <= -FlickVelocity)
             {
                 return -1;
             }
@@ -371,7 +462,7 @@ namespace WinExposeOverlay
 
         private void DisposeSlotCache()
         {
-            foreach (KeyValuePair<int, SlotSnapshot> kv in _slotSnapshots)
+            foreach (KeyValuePair<string, SlotSnapshot> kv in _slotSnapshots)
             {
                 if (kv.Value != null)
                 {
@@ -518,42 +609,55 @@ namespace WinExposeOverlay
             }
         }
 
-        private void StoreSnapshot(int slot, SlotSnapshot snap)
+        private void StoreSnapshot(string key, string currentKey, SlotSnapshot snap)
         {
-            if (snap == null) return;
+            if (snap == null || key == null) return;
             SlotSnapshot existing;
-            if (_slotSnapshots.TryGetValue(slot, out existing) && existing != null)
+            if (_slotSnapshots.TryGetValue(key, out existing) && existing != null)
             {
                 existing.Dispose();
             }
-            _slotSnapshots[slot] = snap;
+            _slotSnapshots[key] = snap;
 
             if (_slotSnapshots.Count > MaxSlots)
             {
-                int farthest = slot;
-                int bestDist = -1;
-                foreach (KeyValuePair<int, SlotSnapshot> kv in _slotSnapshots)
+                string evictKey = null;
+                foreach (KeyValuePair<string, SlotSnapshot> kv in _slotSnapshots)
                 {
-                    int d = Math.Abs(kv.Key - _currentSlot);
-                    if (d > bestDist)
+                    if (kv.Key != key && kv.Key != currentKey)
                     {
-                        bestDist = d;
-                        farthest = kv.Key;
+                        evictKey = kv.Key;
+                        break;
                     }
                 }
-                SlotSnapshot evict;
-                if (_slotSnapshots.TryGetValue(farthest, out evict) && evict != null)
+                if (evictKey == null)
                 {
-                    evict.Dispose();
+                    foreach (KeyValuePair<string, SlotSnapshot> kv in _slotSnapshots)
+                    {
+                        if (kv.Key != key)
+                        {
+                            evictKey = kv.Key;
+                            break;
+                        }
+                    }
                 }
-                _slotSnapshots.Remove(farthest);
+                if (evictKey != null)
+                {
+                    SlotSnapshot evict;
+                    if (_slotSnapshots.TryGetValue(evictKey, out evict) && evict != null)
+                    {
+                        evict.Dispose();
+                    }
+                    _slotSnapshots.Remove(evictKey);
+                }
             }
         }
 
-        private SlotSnapshot GetSnapshot(int slot)
+        private SlotSnapshot GetSnapshot(string key)
         {
+            if (key == null) return null;
             SlotSnapshot snap;
-            if (_slotSnapshots.TryGetValue(slot, out snap))
+            if (_slotSnapshots.TryGetValue(key, out snap))
             {
                 return snap;
             }
@@ -601,6 +705,13 @@ namespace WinExposeOverlay
             private readonly Rectangle _bounds;
             private readonly double _dpi;
             private int _slot;
+
+            // Registry-backed desktop identity + edge availability (resolved on open).
+            private string _desktopKey;
+            private bool _hasLeftDesktop = true;
+            private bool _hasRightDesktop = true;
+            private bool _guidKnown;
+            private Guid _startDesktopGuid = Guid.Empty;
 
             private HostForm _hostForm;
             private IntPtr _hostHwnd;
@@ -673,8 +784,14 @@ namespace WinExposeOverlay
                         screenDc, _bounds.Left, _bounds.Top,
                         DesktopSwitchNative.SRCCOPY | DesktopSwitchNative.CAPTUREBLT);
 
+                    string leftKey;
+                    string rightKey;
+                    _owner.ResolveDesktopKeyAndEdges(
+                        _slot, out _desktopKey, out leftKey, out rightKey,
+                        out _hasLeftDesktop, out _hasRightDesktop, out _guidKnown, out _startDesktopGuid);
+
                     SlotSnapshot curCopy = CopyDc(screenDc, _curDc, _monW, _monH);
-                    _owner.StoreSnapshot(_slot, curCopy);
+                    _owner.StoreSnapshot(_desktopKey, _desktopKey, curCopy);
 
                     _backDc = DesktopSwitchNative.CreateCompatibleDC(screenDc);
                     _backBmp = DesktopSwitchNative.CreateCompatibleBitmap(screenDc, _monW, _monH);
@@ -684,8 +801,16 @@ namespace WinExposeOverlay
                     }
                     _backOldBmp = DesktopSwitchNative.SelectObject(_backDc, _backBmp);
 
-                    BuildNeighbour(screenDc, _slot - 1, false, out _leftDc, out _leftBmp, out _leftOldBmp);
-                    BuildNeighbour(screenDc, _slot + 1, true, out _rightDc, out _rightBmp, out _rightOldBmp);
+                    // Never build a neighbour toward a non-existent edge: leaving the
+                    // DC at IntPtr.Zero means RenderAtProgress paints no fake desktop.
+                    if (_hasLeftDesktop)
+                    {
+                        BuildNeighbour(screenDc, leftKey, false, out _leftDc, out _leftBmp, out _leftOldBmp);
+                    }
+                    if (_hasRightDesktop)
+                    {
+                        BuildNeighbour(screenDc, rightKey, true, out _rightDc, out _rightBmp, out _rightOldBmp);
+                    }
                 }
                 finally
                 {
@@ -749,7 +874,7 @@ namespace WinExposeOverlay
                 return copy;
             }
 
-            private void BuildNeighbour(IntPtr screenDc, int neighbourSlot, bool rightSide,
+            private void BuildNeighbour(IntPtr screenDc, string neighbourKey, bool rightSide,
                 out IntPtr dc, out IntPtr bmp, out IntPtr oldBmp)
             {
                 dc = IntPtr.Zero;
@@ -766,7 +891,7 @@ namespace WinExposeOverlay
                 }
                 oldBmp = DesktopSwitchNative.SelectObject(dc, bmp);
 
-                SlotSnapshot cached = _owner.GetSnapshot(neighbourSlot);
+                SlotSnapshot cached = _owner.GetSnapshot(neighbourKey);
                 if (cached != null && cached.Dc != IntPtr.Zero)
                 {
                     DesktopSwitchNative.BitBlt(dc, 0, 0, _monW, _monH, cached.Dc, 0, 0, DesktopSwitchNative.SRCCOPY);
@@ -880,13 +1005,31 @@ namespace WinExposeOverlay
                 catch (ObjectDisposedException) { }
             }
 
+            // macOS edge rubberband: when the user drags toward a desktop that does
+            // not exist (no left desktop for p < 0, no right desktop for p > 0),
+            // strongly resist so the curtain barely moves and no fake neighbour is
+            // ever revealed. The resisted magnitude stays well under CommitDistance
+            // so FinishClose never commits a switch into a non-existent edge.
+            private double ApplyEdgeResistance(double p)
+            {
+                if (p > 0.0 && !_hasRightDesktop)
+                {
+                    return 0.22 * (1.0 - Math.Exp(-p * 3.0));
+                }
+                if (p < 0.0 && !_hasLeftDesktop)
+                {
+                    return -0.22 * (1.0 - Math.Exp(-(-p) * 3.0));
+                }
+                return p;
+            }
+
             public void SetDriveTarget(double p)
             {
                 lock (_driveLock)
                 {
                     if (_settling) return;
                     _driven = true;
-                    _target = p;
+                    _target = ApplyEdgeResistance(p);
                     WakeAnimLocked();
                 }
             }
@@ -894,6 +1037,12 @@ namespace WinExposeOverlay
             public void Settle(int commitDir, double releaseVelocity)
             {
                 if (_closing) return;
+                // Never commit a switch toward a non-existent edge desktop.
+                if ((commitDir < 0 && !_hasLeftDesktop) || (commitDir > 0 && !_hasRightDesktop))
+                {
+                    commitDir = 0;
+                    releaseVelocity = 0.0;
+                }
                 lock (_driveLock)
                 {
                     _driven = false;
@@ -947,7 +1096,8 @@ namespace WinExposeOverlay
                                     _lastAnimDriveSeq = latestSeq;
                                     if (!_settling)
                                     {
-                                        _target = BitConverter.Int64BitsToDouble(Interlocked.Read(ref _owner._pendingDriveBits));
+                                        _target = ApplyEdgeResistance(
+                                            BitConverter.Int64BitsToDouble(Interlocked.Read(ref _owner._pendingDriveBits)));
                                         _driven = true;
                                     }
                                 }
@@ -1079,10 +1229,39 @@ namespace WinExposeOverlay
                         try { DesktopSwitchNative.SendSwitchDesktop(commitDir > 0); }
                         catch (Exception) { }
 
-                        _slot += commitDir;
-                        _owner._currentSlot = _slot;
+                        // Confirm the switch actually happened before advancing the slot.
+                        // Poll the virtual-desktop registry state underneath the opaque
+                        // curtain; only commit the slot counter once the current GUID
+                        // changed. Fall back to a fixed sleep when GUID tracking is off.
+                        bool switched = false;
+                        if (_guidKnown && _startDesktopGuid != Guid.Empty)
+                        {
+                            int waited = 0;
+                            while (waited < 320)
+                            {
+                                Thread.Sleep(15);
+                                waited += 15;
+                                Guid nowId;
+                                Guid[] nowAll;
+                                if (ReadVirtualDesktopState(out nowId, out nowAll)
+                                    && nowId != _startDesktopGuid)
+                                {
+                                    switched = true;
+                                    break;
+                                }
+                            }
+                        }
+                        else
+                        {
+                            Thread.Sleep(CommitWaitMs);
+                            switched = true;
+                        }
 
-                        Thread.Sleep(CommitWaitMs);
+                        if (switched)
+                        {
+                            _slot += commitDir;
+                            _owner._currentSlot = _slot;
+                        }
 
                         byte[] steps = new byte[] { 160, 64, 0 };
                         for (int i = 0; i < steps.Length; i++)

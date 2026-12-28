@@ -12,7 +12,10 @@ Two components:
   critically damped spring.
 - **`DesktopSwitchOverlay`** - 1:1 continuous horizontal virtual-desktop switching.
   Slides GDI BitBlt snapshots of the neighbouring desktops behind an opaque curtain
-  so Windows' native switch animation never flashes through.
+  so Windows' native switch animation never flashes through. Reads the virtual
+  desktop GUIDs from the registry (`Microsoft.Win32`, read-only) to key desktop
+  snapshots stably, rubberband-resist drags toward a non-existent edge, and poll for
+  the real desktop switch before advancing its slot counter.
 
 Both run on a dedicated STA UI thread with a lock-free `Interlocked` drive path, so
 the input parser thread never blocks.
