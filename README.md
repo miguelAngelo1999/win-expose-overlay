@@ -51,7 +51,11 @@ public DesktopSwitchOverlay(Action<string> log);               // appTitle defau
 public DesktopSwitchOverlay(Action<string> log, string appTitle);
 
 public bool IsOpen { get; }
-// plus the same drag-driven surface (Begin/Drive/End) as ExposeOverlay.
+public bool BeginDrag();                // start a desktop-switch drag session
+public void Drive(double progressSigned); // 1:1 signed drag progress (negative = left)
+public void EndDrag(double velocityProgressPerSec); // release -> spring-settle & commit
+public void Cancel();                   // abort the in-flight drag
+public void Dispose();                  // tear down the overlay
 ```
 
 ### `appTitle`

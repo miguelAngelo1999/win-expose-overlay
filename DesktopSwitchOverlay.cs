@@ -692,7 +692,7 @@ namespace WinExposeOverlay
                     DesktopSwitchNative.ReleaseDC(IntPtr.Zero, screenDc);
                 }
 
-                _hostForm = new HostForm();
+                _hostForm = new HostForm(_owner.AppTitle);
                 _hostForm.Bounds = new Rectangle(-32000, -32000, _monW, _monH);
                 _hostHwnd = _hostForm.Handle;
 
@@ -1057,6 +1057,17 @@ namespace WinExposeOverlay
                 try { _animWake.Set(); }
                 catch (ObjectDisposedException) { }
 
+                Thread at;
+                lock (_driveLock)
+                {
+                    at = _animThread;
+                    _animThread = null;
+                }
+                if (at != null && at != Thread.CurrentThread)
+                {
+                    at.Join(300);
+                }
+
                 try
                 {
                     if (commitDir != 0)
@@ -1065,7 +1076,7 @@ namespace WinExposeOverlay
                         DesktopSwitchNative.SetLayeredWindowAttributes(
                             _hostHwnd, 0, 255, DesktopSwitchNative.LWA_ALPHA);
 
-                        try { WinKeyboardChords.SendSwitchDesktop(commitDir > 0); }
+                        try { DesktopSwitchNative.SendSwitchDesktop(commitDir > 0); }
                         catch (Exception) { }
 
                         _slot += commitDir;
@@ -1109,7 +1120,12 @@ namespace WinExposeOverlay
                 _stopAnim = true;
                 try { _animWake.Set(); }
                 catch (ObjectDisposedException) { }
-                Thread at = _animThread;
+                Thread at;
+                lock (_driveLock)
+                {
+                    at = _animThread;
+                    _animThread = null;
+                }
                 if (at != null && at.IsAlive && Thread.CurrentThread != at)
                 {
                     at.Join(300);
@@ -1160,8 +1176,9 @@ namespace WinExposeOverlay
 
         private sealed class HostForm : Form
         {
-            public HostForm()
+            public HostForm(string appTitle)
             {
+                Text = appTitle + " Desktop Switch";
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
@@ -1224,6 +1241,133 @@ namespace WinExposeOverlay
             {
                 public int x;
                 public int y;
+            }
+
+            // ---- SendInput keyboard chord (self-contained, matches WinMouseFix /
+            // MacTrackpadFix layout: x64 INPUT = 40 bytes, KEYBDINPUT = 24 bytes). ----
+
+            private const ushort VK_CONTROL = 0x11;
+            private const ushort VK_LEFT = 0x25;
+            private const ushort VK_RIGHT = 0x27;
+            private const ushort VK_LWIN = 0x5B;
+
+            private const uint INPUT_KEYBOARD = 1;
+            private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+            private const uint KEYEVENTF_KEYUP = 0x0002;
+
+            private static readonly object SendLock = new object();
+
+#pragma warning disable 0649
+            [StructLayout(LayoutKind.Sequential)]
+            private struct MOUSEINPUT
+            {
+                public int dx;
+                public int dy;
+                public uint mouseData;
+                public uint dwFlags;
+                public uint time;
+                public UIntPtr dwExtraInfo;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct KEYBDINPUT
+            {
+                public ushort wVk;
+                public ushort wScan;
+                public uint dwFlags;
+                public uint time;
+                public UIntPtr dwExtraInfo;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct HARDWAREINPUT
+            {
+                public uint uMsg;
+                public ushort wParamL;
+                public ushort wParamH;
+            }
+
+            [StructLayout(LayoutKind.Explicit)]
+            private struct INPUTUNION
+            {
+                [FieldOffset(0)]
+                public MOUSEINPUT mi;
+                [FieldOffset(0)]
+                public KEYBDINPUT ki;
+                [FieldOffset(0)]
+                public HARDWAREINPUT hi;
+            }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct INPUT
+            {
+                public uint type;
+                public INPUTUNION u;
+            }
+#pragma warning restore 0649
+
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+            public static void SendSwitchDesktop(bool toRight)
+            {
+                ushort arrow = toRight ? VK_RIGHT : VK_LEFT;
+                ushort[] keys = new ushort[] { VK_LWIN, VK_CONTROL, arrow };
+                int n = keys.Length;
+                int cbSize = Marshal.SizeOf(typeof(INPUT));
+                INPUT[] inputs = new INPUT[n * 2];
+                for (int i = 0; i < n; i++)
+                {
+                    inputs[i] = MakeKeyInput(keys[i], false);
+                }
+                for (int i = 0; i < n; i++)
+                {
+                    inputs[n + i] = MakeKeyInput(keys[n - 1 - i], true);
+                }
+
+                lock (SendLock)
+                {
+                    bool allSent = false;
+                    try
+                    {
+                        uint sent = SendInput((uint)inputs.Length, inputs, cbSize);
+                        allSent = (sent == (uint)inputs.Length);
+                    }
+                    finally
+                    {
+                        if (!allSent)
+                        {
+                            try
+                            {
+                                INPUT[] releaseOnly = new INPUT[n];
+                                for (int i = 0; i < n; i++)
+                                {
+                                    releaseOnly[i] = MakeKeyInput(keys[n - 1 - i], true);
+                                }
+                                SendInput((uint)releaseOnly.Length, releaseOnly, cbSize);
+                            }
+                            catch (Exception)
+                            {
+                            }
+                        }
+                    }
+                }
+            }
+
+            private static INPUT MakeKeyInput(ushort vk, bool keyUp)
+            {
+                INPUT inp = new INPUT();
+                inp.type = INPUT_KEYBOARD;
+                inp.u.ki.wVk = vk;
+                inp.u.ki.wScan = 0;
+                inp.u.ki.dwFlags = keyUp ? KEYEVENTF_KEYUP : 0;
+                if (vk == VK_LEFT || vk == VK_RIGHT || vk == VK_LWIN)
+                {
+                    inp.u.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                inp.u.ki.time = 0;
+                inp.u.ki.dwExtraInfo = UIntPtr.Zero;
+                return inp;
             }
 
             [DllImport("user32.dll")]

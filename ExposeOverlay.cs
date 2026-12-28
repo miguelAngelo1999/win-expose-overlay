@@ -69,7 +69,7 @@ namespace WinExposeOverlay
 
         private readonly Action<string> _log;
         private readonly string _appTitle;
-        private bool _smoothOpenSlewClamp;
+        private volatile bool _smoothOpenSlewClamp;
         private readonly object _lifecycleLock = new object();
         private readonly ManualResetEventSlim _uiReady = new ManualResetEventSlim(false);
         private Thread _uiThread;
@@ -1035,9 +1035,10 @@ namespace WinExposeOverlay
             return null;
         }
 
-        // Fast pure-managed 3-pass separable box blur built at <=1280px wide so even
-        // 4740x2600 (200% DPI) opens in ~30-60ms instead of >2s. PaintHostBackground
-        // scales the already-blurred image to full monitor dimensions seamlessly.
+        // Builds the Expose backdrop at <=1280px wide (upscaled seamlessly by
+        // PaintHostBackground) by drawing the crisp, unblurred wallpaper at full
+        // brightness with HighQualityBicubic cover-fit over a dark/light gradient
+        // fallback. macOS-faithful: no downscale blur, no scrim, no vignette.
         private static Bitmap BuildBlurredBackdrop(string wallpaperPath, int width, int height, bool darkMode)
         {
             const int MaxBackdropWidth = 1280;
@@ -1088,106 +1089,6 @@ namespace WinExposeOverlay
             {
                 canvas.Dispose();
                 return null;
-            }
-        }
-
-        private static void BoxBlur3Pass(Bitmap bmp, int radius)
-        {
-            if (radius < 1) return;
-            int w = bmp.Width;
-            int h = bmp.Height;
-            Rectangle rect = new Rectangle(0, 0, w, h);
-            BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
-            try
-            {
-                int stride = data.Stride;
-                int bytes = stride * h;
-                byte[] src = new byte[bytes];
-                byte[] tmp = new byte[bytes];
-                Marshal.Copy(data.Scan0, src, 0, bytes);
-
-                for (int pass = 0; pass < 3; pass++)
-                {
-                    BoxBlurH(src, tmp, w, h, stride, radius);
-                    BoxBlurV(tmp, src, w, h, stride, radius);
-                }
-                Marshal.Copy(src, 0, data.Scan0, bytes);
-            }
-            finally
-            {
-                bmp.UnlockBits(data);
-            }
-        }
-
-        private static void BoxBlurH(byte[] src, byte[] dst, int w, int h, int stride, int r)
-        {
-            int win = r * 2 + 1;
-            for (int y = 0; y < h; y++)
-            {
-                int row = y * stride;
-                int sb = 0, sg = 0, sr = 0;
-                for (int i = -r; i <= r; i++)
-                {
-                    int x = i < 0 ? 0 : (i >= w ? w - 1 : i);
-                    int idx = row + x * 4;
-                    sb += src[idx];
-                    sg += src[idx + 1];
-                    sr += src[idx + 2];
-                }
-                for (int x = 0; x < w; x++)
-                {
-                    int outIdx = row + x * 4;
-                    dst[outIdx] = (byte)(sb / win);
-                    dst[outIdx + 1] = (byte)(sg / win);
-                    dst[outIdx + 2] = (byte)(sr / win);
-                    dst[outIdx + 3] = 255;
-
-                    int remX = x - r;
-                    if (remX < 0) remX = 0;
-                    int addX = x + r + 1;
-                    if (addX >= w) addX = w - 1;
-                    int rIdx = row + remX * 4;
-                    int aIdx = row + addX * 4;
-                    sb += src[aIdx] - src[rIdx];
-                    sg += src[aIdx + 1] - src[rIdx + 1];
-                    sr += src[aIdx + 2] - src[rIdx + 2];
-                }
-            }
-        }
-
-        private static void BoxBlurV(byte[] src, byte[] dst, int w, int h, int stride, int r)
-        {
-            int win = r * 2 + 1;
-            for (int x = 0; x < w; x++)
-            {
-                int col = x * 4;
-                int sb = 0, sg = 0, sr = 0;
-                for (int i = -r; i <= r; i++)
-                {
-                    int y = i < 0 ? 0 : (i >= h ? h - 1 : i);
-                    int idx = y * stride + col;
-                    sb += src[idx];
-                    sg += src[idx + 1];
-                    sr += src[idx + 2];
-                }
-                for (int y = 0; y < h; y++)
-                {
-                    int outIdx = y * stride + col;
-                    dst[outIdx] = (byte)(sb / win);
-                    dst[outIdx + 1] = (byte)(sg / win);
-                    dst[outIdx + 2] = (byte)(sr / win);
-                    dst[outIdx + 3] = 255;
-
-                    int remY = y - r;
-                    if (remY < 0) remY = 0;
-                    int addY = y + r + 1;
-                    if (addY >= h) addY = h - 1;
-                    int rIdx = remY * stride + col;
-                    int aIdx = addY * stride + col;
-                    sb += src[aIdx] - src[rIdx];
-                    sg += src[aIdx + 1] - src[rIdx + 1];
-                    sr += src[aIdx + 2] - src[rIdx + 2];
-                }
             }
         }
 
@@ -1417,6 +1318,7 @@ namespace WinExposeOverlay
             private IntPtr _tbCurtainBmp;
             private IntPtr _tbCurtainOldBmp;
             private int _tbCurtainW, _tbCurtainH;
+            private int _tbCurtainX, _tbCurtainY;
             private int _lastTbAlpha = -1;
             private bool _hasTbCurtain;
             private bool _tbCurtainSuppressed;
@@ -1630,7 +1532,7 @@ namespace WinExposeOverlay
 
             public bool OwnsHandle(IntPtr h)
             {
-                return h != IntPtr.Zero && (h == _hostHwnd || h == _chromeHwnd);
+                return h != IntPtr.Zero && (h == _hostHwnd || h == _chromeHwnd || h == _tbCurtainHwnd);
             }
 
             public bool InitializeAndShow()
@@ -1744,9 +1646,12 @@ namespace WinExposeOverlay
 
                 _initialHasFullscreenCover = hasFullscreenCover;
 
-                // 2b) Register the monitor's taskbar thumbnail LAST (on top of all normal windows,
-                //     matching real Windows Z-order) unless a fullscreen window covers the monitor.
-                if (!hasFullscreenCover)
+                // 2b) Capture the composited taskbar strip into an owned curtain window FIRST so the
+                //     Acrylic blur is preserved. Only register the DWM taskbar thumbnail as a fallback
+                //     when the curtain capture did not succeed, so _taskbarThumb is never orphaned on
+                //     top at opacity 255 behind the curtain.
+                TryCaptureTaskbarCurtain(!hasFullscreenCover);
+                if (!hasFullscreenCover && !_hasTbCurtain)
                 {
                     lock (_dwmLock)
                     {
@@ -1774,11 +1679,6 @@ namespace WinExposeOverlay
                 _openedTick = Environment.TickCount;
                 try
                 {
-                    // Feature A: capture the real composited taskbar strip and raise the
-                    // blurred curtain BEFORE the host is shown, so the taskbar's Acrylic
-                    // blur is preserved and fades out smoothly instead of vanishing at frame 0.
-                    TryCaptureTaskbarCurtain(!hasFullscreenCover);
-
                     _hostForm.Show();
                     ExposeNative.SetWindowPos(
                         _hostHwnd,
@@ -1828,6 +1728,30 @@ namespace WinExposeOverlay
                     if (_hostForm != null && !_hostForm.IsDisposed)
                     {
                         _hostForm.Activate();
+                    }
+
+                    // Enforce strict Z-order after activation: ChromeForm > TbCurtainForm > HostForm.
+                    // Raise the taskbar curtain to topmost at its exact captured screen bounds
+                    // (pixel-exact across mixed-DPI monitors), then re-assert the chrome strictly
+                    // above it so the curtain never occludes chrome and never sinks behind the host.
+                    if (_hasTbCurtain && _tbCurtainHwnd != IntPtr.Zero)
+                    {
+                        ExposeNative.SetWindowPos(
+                            _tbCurtainHwnd,
+                            ExposeNative.HWND_TOPMOST,
+                            _tbCurtainX,
+                            _tbCurtainY,
+                            _tbCurtainW,
+                            _tbCurtainH,
+                            ExposeNative.SWP_NOACTIVATE | ExposeNative.SWP_SHOWWINDOW);
+                        if (_chromeHwnd != IntPtr.Zero)
+                        {
+                            ExposeNative.SetWindowPos(
+                                _chromeHwnd,
+                                ExposeNative.HWND_TOPMOST,
+                                0, 0, 0, 0,
+                                ExposeNative.SWP_NOACTIVATE | ExposeNative.SWP_NOMOVE | ExposeNative.SWP_NOSIZE);
+                        }
                     }
                 }
                 finally
@@ -2216,6 +2140,10 @@ namespace WinExposeOverlay
                         return;
                     }
                     oldBmp = ExposeNative.SelectObject(memDc, memBmp);
+                    if (oldBmp == IntPtr.Zero)
+                    {
+                        return;
+                    }
                     // CAPTUREBLT grabs the layered/composited Acrylic pixels exactly as shown.
                     if (!ExposeNative.BitBlt(
                         memDc, 0, 0, tbW, tbH,
@@ -2251,17 +2179,52 @@ namespace WinExposeOverlay
                 _tbCurtainOldBmp = oldBmp;
                 _tbCurtainW = tbW;
                 _tbCurtainH = tbH;
+                _tbCurtainX = tbScreenL;
+                _tbCurtainY = tbScreenT;
 
-                _tbCurtainForm = new TbCurtainForm(this, tbW, tbH);
-                _tbCurtainForm.StartPosition = FormStartPosition.Manual;
-                _tbCurtainForm.ShowInTaskbar = false;
-                _tbCurtainForm.Bounds = new Rectangle(tbScreenL, tbScreenT, tbW, tbH);
-                _tbCurtainHwnd = _tbCurtainForm.Handle;
+                try
+                {
+                    _tbCurtainForm = new TbCurtainForm(this, tbW, tbH);
+                    _tbCurtainForm.StartPosition = FormStartPosition.Manual;
+                    _tbCurtainForm.ShowInTaskbar = false;
+                    _tbCurtainForm.Bounds = new Rectangle(tbScreenL, tbScreenT, tbW, tbH);
+                    _tbCurtainHwnd = _tbCurtainForm.Handle;
 
-                ExposeNative.SetLayeredWindowAttributes(_tbCurtainHwnd, 0, 255, ExposeNative.LWA_ALPHA);
-                ExposeNative.ShowWindow(_tbCurtainHwnd, ExposeNative.SW_SHOWNOACTIVATE);
-                _hasTbCurtain = true;
-                _lastTbAlpha = 255;
+                    ExposeNative.SetLayeredWindowAttributes(_tbCurtainHwnd, 0, 255, ExposeNative.LWA_ALPHA);
+                    ExposeNative.ShowWindow(_tbCurtainHwnd, ExposeNative.SW_SHOWNOACTIVATE);
+                    _hasTbCurtain = true;
+                    _lastTbAlpha = 255;
+                }
+                catch (Exception ex)
+                {
+                    _owner.Log("ExposeOverlay: TryCaptureTaskbarCurtain show failed, falling back to thumbnail: " + ex.Message);
+                    if (_tbCurtainForm != null)
+                    {
+                        try { _tbCurtainForm.Dispose(); } catch { }
+                        _tbCurtainForm = null;
+                    }
+                    if (_tbCurtainDc != IntPtr.Zero)
+                    {
+                        if (_tbCurtainOldBmp != IntPtr.Zero)
+                        {
+                            try { ExposeNative.SelectObject(_tbCurtainDc, _tbCurtainOldBmp); } catch { }
+                            _tbCurtainOldBmp = IntPtr.Zero;
+                        }
+                        if (_tbCurtainBmp != IntPtr.Zero)
+                        {
+                            try { ExposeNative.DeleteObject(_tbCurtainBmp); } catch { }
+                            _tbCurtainBmp = IntPtr.Zero;
+                        }
+                        try { ExposeNative.DeleteDC(_tbCurtainDc); } catch { }
+                        _tbCurtainDc = IntPtr.Zero;
+                    }
+                    _tbCurtainHwnd = IntPtr.Zero;
+                    _tbCurtainW = 0;
+                    _tbCurtainH = 0;
+                    _tbCurtainX = 0;
+                    _tbCurtainY = 0;
+                    _hasTbCurtain = false;
+                }
             }
 
             // Paints the captured taskbar strip 1:1 with zero flicker (double-buffered form).
