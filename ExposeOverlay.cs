@@ -1310,7 +1310,7 @@ namespace WinExposeOverlay
             // Feature A (v2.1.4): real composited taskbar Acrylic blur curtain. On
             // Windows 11 DwmRegisterThumbnail on Shell_TrayWnd strips the taskbar's
             // Acrylic blur, so we BitBlt the live composited strip before the host is
-            // shown and fade a tiny borderless layered curtain window instead of the
+            // shown and slide a tiny borderless layered curtain window instead of the
             // blur-less DWM _taskbarThumb.
             private Form _tbCurtainForm;
             private IntPtr _tbCurtainHwnd;
@@ -1322,6 +1322,12 @@ namespace WinExposeOverlay
             private int _lastTbAlpha = -1;
             private bool _hasTbCurtain;
             private bool _tbCurtainSuppressed;
+            // Smooth off-screen slide of the taskbar (full opacity, real Acrylic blur
+            // preserved). Docked edge is resolved once at open: axis is -1/0/+1 per X/Y.
+            private int _tbSlideAxisX;
+            private int _tbSlideAxisY;
+            private int _lastTbOffX = int.MinValue;
+            private int _lastTbOffY = int.MinValue;
 
             // Animation state (shared safely with the DwmFlush worker).
             private readonly object _driveLock = new object();
@@ -2182,6 +2188,44 @@ namespace WinExposeOverlay
                 _tbCurtainX = tbScreenL;
                 _tbCurtainY = tbScreenT;
 
+                // Resolve the docked edge once so the curtain slides straight off that
+                // edge (down/up/left/right) instead of fading. Compare the taskbar
+                // strip against the monitor rect: the edge it hugs is the slide-out
+                // direction. Bottom is the Win11 default.
+                _tbSlideAxisX = 0;
+                _tbSlideAxisY = 0;
+                int tbDistLeft = tbScreenL - _monitor.Left;
+                int tbDistTop = tbScreenT - _monitor.Top;
+                int tbDistRight = _monitor.Right - (tbScreenL + tbW);
+                int tbDistBottom = _monitor.Bottom - (tbScreenT + tbH);
+                if (tbW >= tbH)
+                {
+                    // Horizontal strip: docked on the top or bottom edge.
+                    if (tbDistTop < tbDistBottom)
+                    {
+                        _tbSlideAxisY = -1;
+                    }
+                    else
+                    {
+                        _tbSlideAxisY = 1;
+                    }
+                }
+                else
+                {
+                    // Vertical strip: docked on the left or right edge.
+                    if (tbDistLeft <= tbDistRight)
+                    {
+                        _tbSlideAxisX = -1;
+                    }
+                    else
+                    {
+                        _tbSlideAxisX = 1;
+                    }
+                }
+                // Frame 0 starts at rest, exactly over the real taskbar, zero jump.
+                _lastTbOffX = 0;
+                _lastTbOffY = 0;
+
                 try
                 {
                     _tbCurtainForm = new TbCurtainForm(this, tbW, tbH);
@@ -2299,6 +2343,39 @@ namespace WinExposeOverlay
                 _taskbarSource = tbSource;
                 _taskbarFrom = tbFrom;
                 _hasTaskbarThumb = true;
+
+                // Resolve the docked edge for the fallback thumbnail slide (same scheme as
+                // the curtain path) so it glides off its edge at full opacity, not fades.
+                _tbSlideAxisX = 0;
+                _tbSlideAxisY = 0;
+                float tbMonL = _taskbarFrom.Left;
+                float tbMonT = _taskbarFrom.Top;
+                float tbMonR = (_monitor.Width) - _taskbarFrom.Right;
+                float tbMonB = (_monitor.Height - 1) - _taskbarFrom.Bottom;
+                if (_taskbarFrom.Width >= _taskbarFrom.Height)
+                {
+                    if (tbMonT <= tbMonB)
+                    {
+                        _tbSlideAxisY = -1;
+                    }
+                    else
+                    {
+                        _tbSlideAxisY = 1;
+                    }
+                }
+                else
+                {
+                    if (tbMonL <= tbMonR)
+                    {
+                        _tbSlideAxisX = -1;
+                    }
+                    else
+                    {
+                        _tbSlideAxisX = 1;
+                    }
+                }
+                _lastTbOffX = 0;
+                _lastTbOffY = 0;
                 return true;
             }
 
@@ -3777,13 +3854,23 @@ namespace WinExposeOverlay
                     ExposeNative.DwmUpdateThumbnailProperties(it.Thumb, ref props);
                 }
 
-                // 3a) Feature A: fade the blurred taskbar curtain (preferred path). This keeps
-                //     the real Acrylic blur instead of the blur-less DWM thumbnail.
+                // 3a) Feature A: slide the blurred taskbar curtain off its docked edge at
+                //     FULL opacity (preferred path). This keeps the real Acrylic blur and
+                //     moves the strip out of screen instead of fading it from thin air.
                 if (_hasTbCurtain && _tbCurtainHwnd != IntPtr.Zero)
                 {
-                    byte tbAlpha = _tbCurtainSuppressed
-                        ? (byte)0
-                        : (byte)Math.Round(255.0 * (1.0 - SmoothStep(0.0, 0.45, p01)));
+                    double tbSlide = SmoothStep(0.0, 0.85, p01);
+                    int dx = (int)Math.Round(_tbSlideAxisX * _tbCurtainW * tbSlide);
+                    int dy = (int)Math.Round(_tbSlideAxisY * _tbCurtainH * tbSlide);
+                    byte tbAlpha = (_tbCurtainSuppressed || tbSlide >= 1.0) ? (byte)0 : (byte)255;
+                    if (!_tbCurtainSuppressed && (dx != _lastTbOffX || dy != _lastTbOffY))
+                    {
+                        ExposeNative.SetWindowPos(_tbCurtainHwnd, IntPtr.Zero,
+                            _tbCurtainX + dx, _tbCurtainY + dy, 0, 0,
+                            ExposeNative.SWP_NOSIZE | ExposeNative.SWP_NOZORDER | ExposeNative.SWP_NOACTIVATE | ExposeNative.SWP_ASYNCWINDOWPOS);
+                        _lastTbOffX = dx;
+                        _lastTbOffY = dy;
+                    }
                     if (tbAlpha != _lastTbAlpha)
                     {
                         ExposeNative.SetLayeredWindowAttributes(_tbCurtainHwnd, 0, tbAlpha, ExposeNative.LWA_ALPHA);
@@ -3791,15 +3878,19 @@ namespace WinExposeOverlay
                     }
                 }
 
-                // 3b) Render taskbar thumbnail on top at its exact real position, fading out by
-                //     p01 = 0.45. Fallback only when the blurred curtain is unavailable.
+                // 3b) Render the taskbar thumbnail on top, sliding it off its docked edge at
+                //     FULL opacity (same unhurried glide as the curtain). Fallback only when
+                //     the blurred curtain is unavailable.
                 if (!_hasTbCurtain && _hasTaskbarThumb && _taskbarThumb != IntPtr.Zero)
                 {
-                    byte tbAlpha = (byte)Math.Round(255.0 * (1.0 - SmoothStep(0.0, 0.45, p01)));
-                    int tl = (int)Math.Round(_taskbarFrom.Left);
-                    int tt = (int)Math.Round(_taskbarFrom.Top);
-                    int tr = (int)Math.Round(_taskbarFrom.Right);
-                    int tb = (int)Math.Round(_taskbarFrom.Bottom);
+                    double tbSlide = SmoothStep(0.0, 0.85, p01);
+                    int dx = (int)Math.Round(_tbSlideAxisX * _taskbarFrom.Width * tbSlide);
+                    int dy = (int)Math.Round(_tbSlideAxisY * _taskbarFrom.Height * tbSlide);
+                    byte tbAlpha = _tbCurtainSuppressed ? (byte)0 : (byte)255;
+                    int tl = (int)Math.Round(_taskbarFrom.Left) + dx;
+                    int tt = (int)Math.Round(_taskbarFrom.Top) + dy;
+                    int tr = (int)Math.Round(_taskbarFrom.Right) + dx;
+                    int tb = (int)Math.Round(_taskbarFrom.Bottom) + dy;
                     if (tr <= tl) tr = tl + 1;
                     if (tb <= tt) tb = tt + 1;
 
@@ -3812,7 +3903,7 @@ namespace WinExposeOverlay
                     tp.rcDestination = new ExposeNative.RECT { Left = tl, Top = tt, Right = tr, Bottom = tb };
                     tp.rcSource = _taskbarSource;
                     tp.opacity = tbAlpha;
-                    tp.fVisible = tbAlpha > 0;
+                    tp.fVisible = tbAlpha > 0 && tbSlide < 1.0;
                     tp.fSourceClientAreaOnly = false;
                     ExposeNative.DwmUpdateThumbnailProperties(_taskbarThumb, ref tp);
                 }
@@ -4734,6 +4825,8 @@ namespace WinExposeOverlay
                     _hasTbCurtain = false;
                     _tbCurtainSuppressed = false;
                     _lastTbAlpha = -1;
+                    _lastTbOffX = int.MinValue;
+                    _lastTbOffY = int.MinValue;
 
                     if (_taskbarThumb != IntPtr.Zero)
                     {
@@ -5159,7 +5252,7 @@ namespace WinExposeOverlay
         // ---- Owned Blurred Taskbar Curtain (Feature A, v2.1.4) ----
 
         // Tiny borderless layered window that paints the real composited (Acrylic) taskbar
-        // strip captured via BitBlt, so the taskbar blur is preserved and fades out smoothly
+        // strip captured via BitBlt, so the taskbar blur is preserved and slides out smoothly
         // instead of being stripped the instant DwmRegisterThumbnail targets Shell_TrayWnd.
         private sealed class TbCurtainForm : Form
         {
@@ -5238,8 +5331,10 @@ namespace WinExposeOverlay
             public const int CAPTUREBLT = 0x40000000;
             public const uint SWP_NOSIZE = 0x0001;
             public const uint SWP_NOMOVE = 0x0002;
+            public const uint SWP_NOZORDER = 0x0004;
             public const uint SWP_NOACTIVATE = 0x0010;
             public const uint SWP_SHOWWINDOW = 0x0040;
+            public const uint SWP_ASYNCWINDOWPOS = 0x4000;
             public static readonly IntPtr HWND_TOP = IntPtr.Zero;
             public static readonly IntPtr HWND_TOPMOST = new IntPtr(-1);
 
