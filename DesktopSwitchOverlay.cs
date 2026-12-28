@@ -315,7 +315,8 @@ namespace WinExposeOverlay
                 if (s == null || s.Closing) return;
                 double latest = BitConverter.Int64BitsToDouble(Interlocked.Read(ref _pendingDriveBits));
                 s.SetDriveTarget(latest);
-                int dir = DecideCommitDirection(latest, vel);
+                double resisted = s.ApplyEdgeResistanceFor(latest);
+                int dir = DecideCommitDirection(resisted, vel);
                 s.Settle(dir, vel);
             });
         }
@@ -1010,8 +1011,17 @@ namespace WinExposeOverlay
             // strongly resist so the curtain barely moves and no fake neighbour is
             // ever revealed. The resisted magnitude stays well under CommitDistance
             // so FinishClose never commits a switch into a non-existent edge.
+            // Same-thread accessor for EndDrag's commit decision (both run on the
+            // STA UI thread, the same thread that sets the edge-availability flags
+            // during InitializeAndShow), so no cross-thread synchronization is needed.
+            internal double ApplyEdgeResistanceFor(double p)
+            {
+                return ApplyEdgeResistance(p);
+            }
+
             private double ApplyEdgeResistance(double p)
             {
+                if (double.IsNaN(p) || double.IsInfinity(p)) return 0.0;
                 if (p > 0.0 && !_hasRightDesktop)
                 {
                     return 0.22 * (1.0 - Math.Exp(-p * 3.0));
@@ -1244,6 +1254,7 @@ namespace WinExposeOverlay
                                 Guid nowId;
                                 Guid[] nowAll;
                                 if (ReadVirtualDesktopState(out nowId, out nowAll)
+                                    && nowId != Guid.Empty
                                     && nowId != _startDesktopGuid)
                                 {
                                     switched = true;
