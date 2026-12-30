@@ -83,6 +83,12 @@ namespace WinExposeOverlay
         private long _driveSeq;
         private volatile int _lastDriveTick;
 
+        // Lock-free VBlank-predicted drive resampler (64-slot ring). Drive() pushes into it
+        // continuously, even before _isOpen becomes true, so the first animation frame already
+        // has real position/velocity history and never lurches on open. Owned by ExposeOverlay
+        // so a new OverlaySession reads fresh pre-open samples through the shared instance.
+        private readonly DriveResampler _resampler = new DriveResampler();
+
         // Active session (owned and mutated on the overlay STA thread unless noted).
         private volatile OverlaySession _session;
 
@@ -94,6 +100,38 @@ namespace WinExposeOverlay
         private int _cachedBgHeight;
         private bool _cachedBgDark;
         private IntPtr _cachedDesktopHwnd = IntPtr.Zero;
+
+        // Off-hot-path taskbar capture cache. Captured once during Prewarm() and refreshed
+        // ~500 ms after each session closes, so opening reuses the cached pixels in ~0.1 ms
+        // (no blocking CAPTUREBLT on the hot path) whenever the taskbar rect is unchanged and
+        // the capture is fresh. Pixels are top-down 32bpp BGRA with alpha already forced to
+        // 0xFF, matching the TbCurtainForm DIB layout exactly.
+        private readonly object _tbCaptureLock = new object();
+        private int[] _tbCapturePixels;
+        private int _tbCaptureW;
+        private int _tbCaptureH;
+        private int _tbCaptureX;
+        private int _tbCaptureY;
+        private long _tbCaptureTicks;
+        private const double TbCaptureMaxAgeMs = 60000.0;
+
+        // Prewarm coalescing: _prewarmRunning gates overlapping Prewarm() calls so they
+        // never pile up; _uiWarmDone gates the one-shot UI-thread warmup so GDI+, DWM, and
+        // WinForms class init / JIT run exactly once at startup.
+        private int _prewarmRunning;
+        private int _uiWarmDone;
+
+        // Coalesced post-close taskbar capture refresh timer and session generation counter
+        // (guards against stale pre-open captures overwriting the cache after a session starts).
+        private readonly object _tbTimerLock = new object();
+        private System.Threading.Timer _tbRefreshTimer;
+        private long _sessionGen;
+
+        // Persistent reusable WinForms surfaces (owned and touched strictly on the UI thread).
+        // Prewarmed during startup WarmUpUiThreadOnce so open/close never pays HWND creation
+        // or the 49.3 MB 4K DIBSection allocation on the hot path.
+        private ExposeHostForm _pooledHostForm;
+        private ExposeChromeForm _pooledChromeForm;
 
         public bool IsOpen
         {
@@ -129,6 +167,11 @@ namespace WinExposeOverlay
             get { return _smoothOpenSlewClamp; }
         }
 
+        private DriveResampler Resampler
+        {
+            get { return _resampler; }
+        }
+
         public ExposeOverlay(Action<string> log)
             : this(log, "WinExposeOverlay")
         {
@@ -143,24 +186,200 @@ namespace WinExposeOverlay
             PrewarmBackdropAsync();
         }
 
+        // Public, idempotent, fire-and-forget startup warmup. Coalesced via _prewarmRunning
+        // so overlapping calls never pile up; no-op while disposed or an overlay is open.
+        public void Prewarm()
+        {
+            if (_disposed || _isOpen)
+            {
+                return;
+            }
+            PrewarmBackdropAsync();
+        }
+
         private void PrewarmBackdropAsync()
         {
+            if (_disposed || _isOpen)
+            {
+                return;
+            }
+            // Coalesce overlapping warmups: only one background pass runs at a time.
+            if (Interlocked.CompareExchange(ref _prewarmRunning, 1, 0) != 0)
+            {
+                return;
+            }
             ThreadPool.QueueUserWorkItem(delegate(object state)
             {
                 try
                 {
+                    if (_disposed || _isOpen)
+                    {
+                        return;
+                    }
                     ExposeNative.POINT pt;
                     pt.x = 0;
                     pt.y = 0;
                     ExposeNative.GetCursorPos(out pt);
                     MonitorInfo mon = GetMonitorForPoint(pt);
-                    // Build small blurred backdrop ahead of time so the first open is instant.
-                    GetOrBuildBackdropBitmap(mon.Width, mon.Height, true, false);
+                    // Prime the desktop WorkerW handle FIRST so we only pre-build the blurred
+                    // backdrop bitmap when no live desktop thumbnail is available (otherwise
+                    // the desktop thumbnail covers the host opaquely and _blurredBg is never drawn).
+                    IntPtr desktopHwnd = GetDesktopWindowHandle();
+                    if (desktopHwnd == IntPtr.Zero)
+                    {
+                        GetOrBuildBackdropBitmap(mon.Width, mon.Height, true, false);
+                    }
+
+                    // Capture the composited taskbar strip ahead of time so the first open
+                    // reuses it in ~0.1 ms instead of a 40-91 ms blocking CAPTUREBLT.
+                    if (!_disposed && !_isOpen)
+                    {
+                        RefreshTaskbarCaptureCache();
+                    }
+
+                    // Once the STA UI thread is ready, post ONE lightweight UI-thread warmup
+                    // so GDI+ static init, the font cache, dwmapi.dll, WinForms/User32 window
+                    // classes, and ComputeLayout all JIT at startup instead of on first open.
+                    if (!_disposed && !_isOpen && EnsureUiReady(2000)
+                        && Interlocked.CompareExchange(ref _uiWarmDone, 1, 0) == 0)
+                    {
+                        PostToUi(new Action(WarmUpUiThreadOnce));
+                    }
                 }
                 catch
                 {
                 }
+                finally
+                {
+                    Interlocked.Exchange(ref _prewarmRunning, 0);
+                }
             });
+        }
+
+        // One-shot UI-thread warmup. Runs on the STA UI thread. Every step is wrapped so a
+        // failure in one never blocks the others, and nothing is ever shown on screen.
+        private void WarmUpUiThreadOnce()
+        {
+            if (_disposed || _isOpen || _session != null)
+            {
+                return;
+            }
+            // 1) Touch GDI+ (static init + font cache + JIT) on a tiny off-screen bitmap.
+            try
+            {
+                using (Bitmap bmp = new Bitmap(16, 16, PixelFormat.Format32bppPArgb))
+                using (Graphics g = Graphics.FromImage(bmp))
+                using (Font font = new Font("Segoe UI", 9f))
+                using (StringFormat sf = new StringFormat())
+                using (GraphicsPath path = new GraphicsPath())
+                using (LinearGradientBrush brush = new LinearGradientBrush(
+                    new Rectangle(0, 0, 16, 16), Color.White, Color.Black, LinearGradientMode.Vertical))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    path.AddRectangle(new Rectangle(0, 0, 16, 16));
+                    g.FillPath(brush, path);
+                    g.DrawString("Wg", font, Brushes.White, 0f, 0f, sf);
+                }
+            }
+            catch
+            {
+            }
+
+            // 2) Load dwmapi.dll (DwmIsCompositionEnabled + DwmFlush).
+            try
+            {
+                bool composed;
+                ExposeNative.DwmIsCompositionEnabled(out composed);
+                ExposeNative.DwmFlush();
+            }
+            catch
+            {
+            }
+
+            // 3) Prewarm the persistent reusable ExposeHostForm + ExposeChromeForm (including
+            //    the full-screen CreateDIBSection and ULW unmanaged blocks) on the UI thread
+            //    with zero visible flash (alpha=0, hidden) so first open skips ~80 ms of
+            //    HWND/DIB allocation.
+            try
+            {
+                ExposeNative.POINT pt;
+                pt.x = 0;
+                pt.y = 0;
+                ExposeNative.GetCursorPos(out pt);
+                MonitorInfo mon = GetMonitorForPoint(pt);
+                int overlayH = Math.Max(1, mon.Height - 1);
+
+                if (_pooledHostForm == null || _pooledHostForm.IsDisposed)
+                {
+                    ExposeHostForm host = new ExposeHostForm(_appTitle);
+                    host.ConfigureForMonitor(mon.Left, mon.Top, mon.Width, overlayH, _appTitle + " Mission Control");
+                    IntPtr hostHwnd = host.Handle;
+                    ExposeNative.SetLayeredWindowAttributes(hostHwnd, 0, 0, ExposeNative.LWA_ALPHA);
+                    _pooledHostForm = host;
+                    GC.KeepAlive(hostHwnd);
+                }
+
+                if (_pooledChromeForm == null || _pooledChromeForm.IsDisposed
+                    || _pooledChromeForm.SurfaceWidth != mon.Width || _pooledChromeForm.SurfaceHeight != overlayH)
+                {
+                    if (_pooledChromeForm != null)
+                    {
+                        try { _pooledChromeForm.Dispose(); } catch { }
+                    }
+                    ExposeChromeForm chrome = new ExposeChromeForm(mon.Left, mon.Top, mon.Width, overlayH, _appTitle);
+                    IntPtr chromeHwnd = chrome.Handle;
+                    _pooledChromeForm = chrome;
+                    GC.KeepAlive(chromeHwnd);
+                }
+            }
+            catch
+            {
+            }
+
+            // 4) Warm the layout math/JIT with a tiny synthetic single-item input.
+            try
+            {
+                WarmComputeLayout();
+            }
+            catch
+            {
+            }
+        }
+
+        // OverlaySession.ComputeLayout() is a parameterless instance method that reads the
+        // live session state (_items, _monitor, _dpi, fonts, DWM thumbnails) and mutates each
+        // item's To rect. Building a real OverlaySession just to warm it would register DWM
+        // thumbnails and start the animation thread, which must never happen for a hidden
+        // startup warmup. Instead this JITs the same cover-fit packing arithmetic over a
+        // synthetic single-item input so the hot floating-point paths are compiled at startup
+        // with zero session side effects.
+        private static void WarmComputeLayout()
+        {
+            const int n = 1;
+            float dpi = 1.0f;
+            float areaW = 1920f;
+            float areaH = 1080f;
+            float labelReserve = 42f * dpi;
+            float[] realW = new float[n];
+            float[] realH = new float[n];
+            realW[0] = 800f;
+            realH[0] = 600f;
+            double availArea = (double)areaW * (double)Math.Max(60f, areaH - labelReserve);
+            double totalWinArea = (double)realW[0] * (double)realH[0];
+            float scale = 0.85f;
+            if (totalWinArea > 0.0)
+            {
+                scale = (float)Math.Sqrt(availArea / totalWinArea) * 0.85f;
+            }
+            for (int i = 0; i < n; i++)
+            {
+                float w = Math.Max(1f, realW[i] * scale);
+                float h = Math.Max(1f, realH[i] * scale);
+                float cover = Math.Max(w / realW[i], h / realH[i]);
+                RectangleF probe = new RectangleF(0f, 0f, w * cover, h * cover);
+                GC.KeepAlive(probe);
+            }
         }
 
         // ---- Public API ----
@@ -178,10 +397,11 @@ namespace WinExposeOverlay
                 return false;
             }
 
+            long dispatchTicks = Stopwatch.GetTimestamp();
             bool started = false;
             if (Thread.CurrentThread == _uiThread)
             {
-                started = BeginInternal(appOnly, darkMode, true, false);
+                started = BeginInternal(appOnly, darkMode, true, false, dispatchTicks);
             }
             else
             {
@@ -195,7 +415,7 @@ namespace WinExposeOverlay
                 {
                     inv.Invoke(new Action(delegate
                     {
-                        started = BeginInternal(appOnly, darkMode, true, false);
+                        started = BeginInternal(appOnly, darkMode, true, false, dispatchTicks);
                     }));
                 }
                 catch (Exception ex)
@@ -210,7 +430,7 @@ namespace WinExposeOverlay
 
         public void Drive(double progress01)
         {
-            if (_disposed || !_isOpen)
+            if (_disposed)
             {
                 return;
             }
@@ -224,6 +444,16 @@ namespace WinExposeOverlay
             double clamped = progress01;
             if (clamped < 0.0) clamped = 0.0;
             if (clamped > 2.5) clamped = 2.5;
+
+            // Push into the resampler FIRST, even before _isOpen becomes true, so the first
+            // animation frame of a just-opening session already has real position/velocity
+            // history (zero open lurch). The push is allocation-free and synchronized via a tiny writer lock.
+            _resampler.Push(Stopwatch.GetTimestamp(), clamped);
+
+            if (!_isOpen)
+            {
+                return;
+            }
 
             Interlocked.Exchange(ref _pendingDriveBits, BitConverter.DoubleToInt64Bits(clamped));
             _lastDriveTick = Environment.TickCount;
@@ -248,6 +478,10 @@ namespace WinExposeOverlay
                 return;
             }
 
+            // Seal Drag #1's resampler tail synchronously on drag release BEFORE posting to
+            // the UI thread, so a subsequent drag cannot blend velocity/position across drags.
+            _resampler.MarkBoundary();
+
             double v = velocityProgressPerSec;
             if (double.IsNaN(v) || double.IsInfinity(v))
             {
@@ -260,7 +494,15 @@ namespace WinExposeOverlay
 
             PostToUi(delegate
             {
-                if (Interlocked.Read(ref _driveSeq) > endSeq) return;
+                long nowSeq = Interlocked.Read(ref _driveSeq);
+                if (nowSeq > endSeq)
+                {
+                    // A later Drive() superseded this EndDrag within the same drag. With
+                    // the MmfWinBridge two-thread race fixed this must not happen, so surface
+                    // it in logs instead of bailing silently.
+                    Log(string.Format("ExposeOverlay: EndDrag superseded (endSeq={0} nowSeq={1}), ignoring", endSeq, nowSeq));
+                    return;
+                }
                 OverlaySession s = _session;
                 if (s == null || s.Closing) return;
                 // Consume any final Drive sample from this drag (even if AnimLoop
@@ -352,11 +594,17 @@ namespace WinExposeOverlay
                 return;
             }
 
+            // Capture and advance the resampler boundary now, before PostToUi, so late
+            // teardown never wipes pre-open Drive() samples belonging to a new gesture.
+            long closeSeq = _resampler.CurrentSeq;
+            _resampler.AdvanceMinValidTo(closeSeq);
+
             PostToUi(delegate
             {
                 OverlaySession s = _session;
                 if (s != null && !s.Closing)
                 {
+                    s.RecordCloseResamplerSeq(closeSeq);
                     s.Settle(false, 0.0, false);
                 }
             });
@@ -370,6 +618,7 @@ namespace WinExposeOverlay
             }
             _disposed = true;
             _isOpen = false;
+            DisposeTbRefreshTimer();
 
             Thread t = _uiThread;
             Control inv = _invoker;
@@ -403,6 +652,9 @@ namespace WinExposeOverlay
             _uiThread.IsBackground = true;
             _uiThread.Name = _appTitle + "ExposeOverlay";
             _uiThread.SetApartmentState(ApartmentState.STA);
+            // macOS-grade responsiveness: raise the STA UI thread so marshaled BeginDrag /
+            // chrome presents are never preempted by Normal-priority background work.
+            try { _uiThread.Priority = ThreadPriority.Highest; } catch { }
             _uiThread.Start();
         }
 
@@ -412,21 +664,26 @@ namespace WinExposeOverlay
             return _uiReady.Wait(timeoutMs);
         }
 
-        private void PostToUi(Action action)
+        // Returns true when the action ran synchronously or was accepted by BeginInvoke,
+        // false when it was dropped (no invoker, disposed, or BeginInvoke threw). Callers
+        // that coalesce posts rely on this to avoid a stuck in-flight flag.
+        private bool PostToUi(Action action)
         {
             Control inv = _invoker;
-            if (inv == null || _disposed) return;
+            if (inv == null || _disposed) return false;
             if (Thread.CurrentThread == _uiThread)
             {
                 action();
-                return;
+                return true;
             }
             try
             {
                 inv.BeginInvoke(action);
+                return true;
             }
             catch
             {
+                return false;
             }
         }
 
@@ -451,6 +708,7 @@ namespace WinExposeOverlay
             finally
             {
                 ForceCleanupSession();
+                DisposeReusableForms();
                 DisposeBgCache();
                 if (_invoker != null)
                 {
@@ -465,13 +723,147 @@ namespace WinExposeOverlay
             }
         }
 
+        private void DisposeTbRefreshTimer()
+        {
+            System.Threading.Timer t = null;
+            lock (_tbTimerLock)
+            {
+                t = _tbRefreshTimer;
+                _tbRefreshTimer = null;
+            }
+            if (t != null)
+            {
+                try { t.Dispose(); } catch { }
+            }
+        }
+
+        private void OnTbRefreshTimerCallback(object state)
+        {
+            try
+            {
+                if (!_disposed && !_isOpen)
+                {
+                    RefreshTaskbarCaptureCache();
+                }
+            }
+            catch
+            {
+            }
+        }
+
         private void ShutdownOnUiThread()
         {
+            DisposeTbRefreshTimer();
             ForceCleanupSession();
+            DisposeReusableForms();
             DisposeBgCache();
             if (_appContext != null)
             {
                 _appContext.ExitThread();
+            }
+        }
+
+        // UI-thread-only persistent form pool helpers (Phase 3).
+        private ExposeHostForm AcquireHostForm(OverlaySession session, int left, int top, int width, int height)
+        {
+            ExposeHostForm host = _pooledHostForm;
+            if (host == null || host.IsDisposed)
+            {
+                host = new ExposeHostForm(_appTitle);
+                _pooledHostForm = host;
+            }
+            host.AttachSession(session);
+            host.ConfigureForMonitor(left, top, width, height, _appTitle + " Mission Control");
+            IntPtr forceHandle = host.Handle;
+            GC.KeepAlive(forceHandle);
+            return host;
+        }
+
+        private ExposeChromeForm AcquireChromeForm(int width, int height, int left, int top)
+        {
+            int w = Math.Max(1, width);
+            int h = Math.Max(1, height);
+            ExposeChromeForm chrome = _pooledChromeForm;
+            if (chrome == null || chrome.IsDisposed || chrome.SurfaceWidth != w || chrome.SurfaceHeight != h)
+            {
+                if (chrome != null)
+                {
+                    try { chrome.Dispose(); } catch { }
+                }
+                chrome = new ExposeChromeForm(left, top, w, h, _appTitle);
+                _pooledChromeForm = chrome;
+            }
+            else
+            {
+                chrome.SetPositionForReuse(left, top);
+            }
+            IntPtr forceHandle = chrome.Handle;
+            GC.KeepAlive(forceHandle);
+            return chrome;
+        }
+
+        private void ReleaseReusableForms(ExposeHostForm host, ExposeChromeForm chrome)
+        {
+            if (chrome != null)
+            {
+                bool hideOk = false;
+                try
+                {
+                    hideOk = chrome.PrepareForHide();
+                    chrome.Hide();
+                }
+                catch
+                {
+                }
+                if (!hideOk || _disposed)
+                {
+                    try { chrome.Dispose(); } catch { }
+                    if (object.ReferenceEquals(_pooledChromeForm, chrome))
+                    {
+                        _pooledChromeForm = null;
+                    }
+                }
+            }
+
+            if (host != null)
+            {
+                try { host.DetachSession(); } catch { }
+                try
+                {
+                    if (!host.IsDisposed && host.IsHandleCreated)
+                    {
+                        ExposeNative.SetLayeredWindowAttributes(host.Handle, 0, 0, ExposeNative.LWA_ALPHA);
+                    }
+                }
+                catch
+                {
+                }
+                try { host.Hide(); } catch { }
+                if (_disposed)
+                {
+                    try { host.Dispose(); } catch { }
+                    if (host == _pooledHostForm)
+                    {
+                        _pooledHostForm = null;
+                    }
+                }
+            }
+        }
+
+        private void DisposeReusableForms()
+        {
+            ExposeChromeForm chrome = _pooledChromeForm;
+            _pooledChromeForm = null;
+            if (chrome != null)
+            {
+                try { chrome.Dispose(); } catch { }
+            }
+
+            ExposeHostForm host = _pooledHostForm;
+            _pooledHostForm = null;
+            if (host != null)
+            {
+                try { host.Dispose(); } catch { }
             }
         }
 
@@ -511,6 +903,11 @@ namespace WinExposeOverlay
 
         private bool BeginInternal(bool appOnly, bool darkMode, bool startDriven, bool startOpen)
         {
+            return BeginInternal(appOnly, darkMode, startDriven, startOpen, Stopwatch.GetTimestamp());
+        }
+
+        private bool BeginInternal(bool appOnly, bool darkMode, bool startDriven, bool startOpen, long dispatchTicks)
+        {
             if (_disposed)
             {
                 return false;
@@ -524,16 +921,21 @@ namespace WinExposeOverlay
                 }
                 if (_session != null)
                 {
-                    _session.ForceCloseImmediate();
+                    // A newer session is opening: advance only to any closeSeq already
+                    // captured by the closing session so incoming pre-open Drive()
+                    // samples for the new session are preserved.
+                    _session.ForceCloseImmediate(false);
                     _session = null;
                 }
             }
+            Interlocked.Increment(ref _sessionGen);
 
-            Bitmap blurredBg = null;
             OverlaySession session = null;
             try
             {
                 Stopwatch sw = Stopwatch.StartNew();
+                double tickMs = 1000.0 / Stopwatch.Frequency;
+                long tMarshalEnd = Stopwatch.GetTimestamp();
                 IntPtr previousFg = ExposeNative.GetForegroundWindow();
                 uint fgPid = 0;
                 if (previousFg != IntPtr.Zero)
@@ -549,7 +951,9 @@ namespace WinExposeOverlay
                 double dpiScale = GetDpiScale(mon.Handle);
                 double refreshDt = GetDisplayDt(mon.DeviceName);
 
+                long tEnumStart = Stopwatch.GetTimestamp();
                 List<WindowCandidate> candidates = EnumerateEligibleWindows(mon, appOnly, fgPid);
+                long tEnumEnd = Stopwatch.GetTimestamp();
                 if (candidates == null || candidates.Count == 0)
                 {
                     Log(appOnly
@@ -583,12 +987,20 @@ namespace WinExposeOverlay
                     return false;
                 }
 
-                blurredBg = GetOrBuildBackdropBitmap(mon.Width, mon.Height, darkMode, true);
+                long tBgStart = Stopwatch.GetTimestamp();
                 IntPtr desktopHwnd = GetDesktopWindowHandle();
+                long tBgEnd = Stopwatch.GetTimestamp();
 
                 Interlocked.Exchange(ref _pendingDriveBits, BitConverter.DoubleToInt64Bits(0.0));
                 _lastDriveTick = Environment.TickCount;
 
+                // Atomically reset the resampler ONLY when no fresh Drive() sample arrived in
+                // the last 50 ms. When the user is already mid-flick into the open gap, the
+                // continuous pre-open Push() history is kept so AnimLoop's first frame has real
+                // velocity; when stale, prior-session entries are excluded via _minValidSeq.
+                _resampler.ResetIfStale(Stopwatch.GetTimestamp(), (long)(Stopwatch.Frequency * 0.050), 0.0);
+
+                long tRegStart = Stopwatch.GetTimestamp();
                 session = new OverlaySession(
                     this,
                     mon,
@@ -601,23 +1013,43 @@ namespace WinExposeOverlay
                     startDriven,
                     startOpen,
                     candidates,
-                    desktopHwnd,
-                    blurredBg);
-                blurredBg = null;
+                    desktopHwnd);
+                long tRegEnd = Stopwatch.GetTimestamp();
 
+                long tShowStart = Stopwatch.GetTimestamp();
                 if (!session.InitializeAndShow())
                 {
                     session.ForceCloseImmediate();
                     session = null;
                     return false;
                 }
+                long tShowEnd = Stopwatch.GetTimestamp();
 
                 _session = session;
                 session = null;
                 _isOpen = true;
                 sw.Stop();
+
+                // Build the verbose per-window Z-order debug summary AFTER tShowEnd so none of
+                // the 17-field-per-window string formatting lands on the critical open path.
+                _session.BuildSourceSummary();
+
+                // Per-step open timing (ms; all deltas from Stopwatch.GetTimestamp so the
+                // measurement allocates zero heap). tb/lay/bgFallback are measured inside the
+                // session and surfaced here via TaskbarSetupMs / LayoutMs / BgBuildMs; show is
+                // the residual InitializeAndShow span minus those session-measured spans.
+                double msMarshal = (tMarshalEnd - dispatchTicks) * tickMs;
+                double msEnum = (tEnumEnd - tEnumStart) * tickMs;
+                double msBgBuild = _session.BgBuildMs;
+                double msBg = (tBgEnd - tBgStart) * tickMs + msBgBuild;
+                double msReg = (tRegEnd - tRegStart) * tickMs;
+                double msInit = (tShowEnd - tShowStart) * tickMs;
+                double msTb = _session.TaskbarSetupMs;
+                double msLay = _session.LayoutMs;
+                double msShow = msInit - msTb - msLay - msBgBuild;
+                if (msShow < 0.0) msShow = 0.0;
                 Log(string.Format(
-                    "ExposeOverlay: opened in {0}ms ({1}, {2} windows, bgWindows={3}, taskbarThumb={4}, {5}x{6} @ {7:F0}% DPI, desktopThumb={8}, blurredBg={9})",
+                    "ExposeOverlay: opened in {0}ms ({1}, {2} windows, bgWindows={3}, taskbarThumb={4}, {5}x{6} @ {7:F0}% DPI, desktopThumb={8}, blurredBg={9}) timing[marshal={10:F1} enum={11:F1} bg={12:F1} reg={13:F1} tb={14:F1} lay={15:F1} show={16:F1}]",
                     sw.ElapsedMilliseconds,
                     appOnly ? ("App Expose: " + appName) : "Mission Control",
                     _session.ActiveItemCount,
@@ -627,7 +1059,14 @@ namespace WinExposeOverlay
                     mon.Height,
                     dpiScale * 100.0,
                     _session.HasDesktopThumbnail,
-                    _session.HasBlurredBg));
+                    _session.HasBlurredBg,
+                    msMarshal,
+                    msEnum,
+                    msBg,
+                    msReg,
+                    msTb,
+                    msLay,
+                    msShow));
                 if (!string.IsNullOrEmpty(_session.LastLayoutSummary))
                 {
                     Log(_session.LastLayoutSummary);
@@ -645,11 +1084,6 @@ namespace WinExposeOverlay
                 {
                     try { session.ForceCloseImmediate(); } catch { }
                     session = null;
-                }
-                if (blurredBg != null)
-                {
-                    try { blurredBg.Dispose(); } catch { }
-                    blurredBg = null;
                 }
                 ForceCleanupSession();
                 return false;
@@ -679,12 +1113,38 @@ namespace WinExposeOverlay
             outB = r.Bottom;
         }
 
-        private void OnSessionClosed(OverlaySession closedSession)
+        private void OnSessionClosed(OverlaySession closedSession, long closeSeq)
         {
             if (_session == closedSession)
             {
                 _session = null;
                 _isOpen = false;
+            }
+            if (closeSeq >= 0)
+            {
+                _resampler.AdvanceMinValidTo(closeSeq);
+            }
+            Interlocked.Increment(ref _sessionGen);
+
+            // Refresh the taskbar capture cache ~500 ms after close using a single disposable
+            // coalesced timer (no ThreadPool sleep thread) so repeated quick closes coalesce
+            // into one off-hot-path capture and disposal cancels it cleanly.
+            if (!_disposed)
+            {
+                lock (_tbTimerLock)
+                {
+                    if (!_disposed)
+                    {
+                        if (_tbRefreshTimer == null)
+                        {
+                            _tbRefreshTimer = new System.Threading.Timer(OnTbRefreshTimerCallback, null, 500, Timeout.Infinite);
+                        }
+                        else
+                        {
+                            try { _tbRefreshTimer.Change(500, Timeout.Infinite); } catch { }
+                        }
+                    }
+                }
             }
         }
 
@@ -1035,6 +1495,138 @@ namespace WinExposeOverlay
             return null;
         }
 
+        // ---- Off-Hot-Path Taskbar Capture Cache ----
+
+        // Captures the composited (Acrylic) taskbar strip at the given screen rect into a
+        // top-down 32bpp BGRA int[] with alpha forced to 0xFF. Returns null on any GDI failure.
+        // Safe to call off the UI thread (uses a throwaway screen-compatible DC/bitmap).
+        private static int[] CaptureTaskbarPixels(int screenX, int screenY, int w, int h)
+        {
+            if (w <= 0 || h <= 0) return null;
+            IntPtr screenDc = ExposeNative.GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) return null;
+            IntPtr memDc = IntPtr.Zero;
+            IntPtr dib = IntPtr.Zero;
+            IntPtr oldObj = IntPtr.Zero;
+            IntPtr bits;
+            try
+            {
+                memDc = ExposeNative.CreateCompatibleDC(screenDc);
+                if (memDc == IntPtr.Zero) return null;
+                ExposeNative.BITMAPINFOHEADER bmi = new ExposeNative.BITMAPINFOHEADER();
+                bmi.biSize = Marshal.SizeOf(typeof(ExposeNative.BITMAPINFOHEADER));
+                bmi.biWidth = w;
+                bmi.biHeight = -h; // top-down
+                bmi.biPlanes = 1;
+                bmi.biBitCount = 32;
+                bmi.biCompression = 0;
+                dib = ExposeNative.CreateDIBSection(IntPtr.Zero, ref bmi, 0, out bits, IntPtr.Zero, 0);
+                if (dib == IntPtr.Zero || bits == IntPtr.Zero) return null;
+                oldObj = ExposeNative.SelectObject(memDc, dib);
+                if (!ExposeNative.BitBlt(memDc, 0, 0, w, h, screenDc, screenX, screenY, ExposeNative.SRCCOPY | ExposeNative.CAPTUREBLT))
+                {
+                    return null;
+                }
+                int count = w * h;
+                int[] pixels = new int[count];
+                Marshal.Copy(bits, pixels, 0, count);
+                for (int i = 0; i < count; i++)
+                {
+                    pixels[i] |= unchecked((int)0xFF000000);
+                }
+                return pixels;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                if (oldObj != IntPtr.Zero && memDc != IntPtr.Zero)
+                {
+                    try { ExposeNative.SelectObject(memDc, oldObj); } catch { }
+                }
+                if (dib != IntPtr.Zero) { try { ExposeNative.DeleteObject(dib); } catch { } }
+                if (memDc != IntPtr.Zero) { try { ExposeNative.DeleteDC(memDc); } catch { } }
+                ExposeNative.ReleaseDC(IntPtr.Zero, screenDc);
+            }
+        }
+
+        // Stores a fresh taskbar capture in the cross-session cache.
+        private void StoreTaskbarCapture(int[] pixels, int w, int h, int screenX, int screenY)
+        {
+            if (pixels == null) return;
+            lock (_tbCaptureLock)
+            {
+                _tbCapturePixels = pixels;
+                _tbCaptureW = w;
+                _tbCaptureH = h;
+                _tbCaptureX = screenX;
+                _tbCaptureY = screenY;
+                _tbCaptureTicks = Stopwatch.GetTimestamp();
+            }
+        }
+
+        // Returns the cached taskbar pixels when they match the requested rect and are fresher
+        // than TbCaptureMaxAgeMs; otherwise null so the caller performs a synchronous CAPTUREBLT.
+        private int[] TryGetCachedTaskbarCapture(int screenX, int screenY, int w, int h)
+        {
+            lock (_tbCaptureLock)
+            {
+                if (_tbCapturePixels == null) return null;
+                if (_tbCaptureW != w || _tbCaptureH != h || _tbCaptureX != screenX || _tbCaptureY != screenY)
+                {
+                    return null;
+                }
+                double ageMs = (Stopwatch.GetTimestamp() - _tbCaptureTicks) * (1000.0 / Stopwatch.Frequency);
+                if (ageMs > TbCaptureMaxAgeMs) return null;
+                return _tbCapturePixels;
+            }
+        }
+
+        // Captures the taskbar for the monitor under the cursor into the cache. Called off the
+        // hot path from Prewarm() and ~500 ms after each session close. Finds the taskbar the
+        // same way a session open does (Shell_TrayWnd / Shell_SecondaryTrayWnd intersected with
+        // the cursor's monitor) and stores the composited strip for instant reuse on open.
+        private void RefreshTaskbarCaptureCache()
+        {
+            if (_disposed || _isOpen) return;
+            long gen = Interlocked.Read(ref _sessionGen);
+            try
+            {
+                ExposeNative.POINT pt;
+                pt.x = 0;
+                pt.y = 0;
+                ExposeNative.GetCursorPos(out pt);
+                MonitorInfo mon = GetMonitorForPoint(pt);
+
+                IntPtr tray = ExposeNative.FindWindow("Shell_TrayWnd", null);
+                if (tray == IntPtr.Zero || !ExposeNative.IsWindow(tray) || !ExposeNative.IsWindowVisible(tray))
+                {
+                    return;
+                }
+                ExposeNative.RECT tr;
+                if (!ExposeNative.GetWindowRect(tray, out tr)) return;
+                int l = Math.Max(tr.Left, mon.Left);
+                int t = Math.Max(tr.Top, mon.Top);
+                int r = Math.Min(tr.Right, mon.Right);
+                int b = Math.Min(tr.Bottom, mon.Bottom);
+                int w = r - l;
+                int h = b - t;
+                if (w <= 0 || h <= 0) return;
+                int maxH = Math.Max(1, mon.Height - 1);
+                if (h > maxH) h = maxH;
+                int[] pixels = CaptureTaskbarPixels(l, t, w, h);
+                if (pixels != null && !_disposed && !_isOpen && Interlocked.Read(ref _sessionGen) == gen)
+                {
+                    StoreTaskbarCapture(pixels, w, h, l, t);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         // Builds the Expose backdrop at <=1280px wide (upscaled seamlessly by
         // PaintHostBackground) by drawing the crisp, unblurred wallpaper at full
         // brightness with HighQualityBicubic cover-fit over a dark/light gradient
@@ -1234,6 +1826,286 @@ namespace WinExposeOverlay
             }
         }
 
+        // ---- Lock-Free VBlank-Predicted Drive Resampler ----
+
+        // A 64-slot single-producer (Drive on the input thread) / single-consumer (AnimLoop)
+        // lock-free ring of (timestamp, progress) samples. Sample(targetTicks, ...) finds the
+        // two samples bracketing targetTicks and linearly interpolates/extrapolates progress
+        // and velocity, so the animation thread can predict the drive position at the next
+        // VBlank with zero EMA lag and no 125 Hz -> 100 Hz beat judder. Writers never block.
+        private sealed class DriveResampler
+        {
+            private const int Capacity = 64;
+            private const int Mask = Capacity - 1;
+            private static readonly long StaleTicks = (long)(Stopwatch.Frequency * 0.050);
+            private static readonly long MinVelSpanTicks = (long)(Stopwatch.Frequency * 0.004);
+            private static readonly double MaxSlopePerTick = (MaxAbsReleaseVelocity * 2.0) / Stopwatch.Frequency;
+
+            private readonly object _writeLock = new object();
+            private readonly long[] _ticks = new long[Capacity];
+            private readonly long[] _progBits = new long[Capacity];
+            // Monotonic write counter. The producer bumps it after writing a slot; the consumer
+            // reads it first (acquire) and re-validates after reading (seqlock-style retry).
+            private long _writeSeq;
+            // Lower sequence bound excluding samples prior to a gesture/session boundary.
+            private long _minValidSeq;
+
+            // Current monotonic write sequence (exclusive upper bound of pushed samples).
+            public long CurrentSeq
+            {
+                get { return Interlocked.Read(ref _writeSeq); }
+            }
+
+            // Seal all samples pushed so far so subsequent gestures never blend across them.
+            public void MarkBoundary()
+            {
+                lock (_writeLock)
+                {
+                    long seq = Interlocked.Read(ref _writeSeq);
+                    if (seq > Interlocked.Read(ref _minValidSeq))
+                    {
+                        Interlocked.Exchange(ref _minValidSeq, seq);
+                    }
+                }
+            }
+
+            // Monotonically advance the minimum valid sequence up to seq (clamped to _writeSeq)
+            // without discarding any newer samples pushed after seq.
+            public void AdvanceMinValidTo(long seq)
+            {
+                lock (_writeLock)
+                {
+                    long curWrite = Interlocked.Read(ref _writeSeq);
+                    if (seq > curWrite) seq = curWrite;
+                    if (seq > Interlocked.Read(ref _minValidSeq))
+                    {
+                        Interlocked.Exchange(ref _minValidSeq, seq);
+                    }
+                }
+            }
+
+            // Push one timestamped progress sample. Serialized with boundary updates so a
+            // reset can never interleave with an in-flight input sample.
+            public void Push(long ticks, double progress)
+            {
+                lock (_writeLock)
+                {
+                    long seq = Interlocked.Read(ref _writeSeq);
+                    int slot = (int)(seq & Mask);
+                    Thread.VolatileWrite(ref _ticks[slot], ticks);
+                    Thread.VolatileWrite(ref _progBits[slot], BitConverter.DoubleToInt64Bits(progress));
+                    // Publish the slot last so a concurrent Sample() that observes the new seq is
+                    // guaranteed to see the matching ticks + progress already written.
+                    Interlocked.Increment(ref _writeSeq);
+                }
+            }
+
+            // Atomically resets the active gesture history if no sample arrived within staleTicks,
+            // excluding prior-session entries and seeding (nowTicks, initialProg) as the baseline.
+            public void ResetIfStale(long nowTicks, long staleTicks, double initialProg)
+            {
+                lock (_writeLock)
+                {
+                    long seq = Interlocked.Read(ref _writeSeq);
+                    long minValid = Interlocked.Read(ref _minValidSeq);
+                    bool isStale = true;
+                    if (seq > minValid)
+                    {
+                        int newest = (int)((seq - 1) & Mask);
+                        long newestTicks = Thread.VolatileRead(ref _ticks[newest]);
+                        isStale = (nowTicks - newestTicks) > staleTicks;
+                    }
+                    if (isStale)
+                    {
+                        Interlocked.Exchange(ref _minValidSeq, seq);
+                        int slot = (int)(seq & Mask);
+                        Thread.VolatileWrite(ref _ticks[slot], nowTicks);
+                        Thread.VolatileWrite(ref _progBits[slot], BitConverter.DoubleToInt64Bits(initialProg));
+                        Interlocked.Increment(ref _writeSeq);
+                    }
+                }
+            }
+
+            // Ticks of the most recent valid sample, or long.MinValue if none is available.
+            public long LastTicks
+            {
+                get
+                {
+                    for (int attempt = 0; attempt < 3; attempt++)
+                    {
+                        long seq = Interlocked.Read(ref _writeSeq);
+                        long minValid = Interlocked.Read(ref _minValidSeq);
+                        if (seq <= minValid) return long.MinValue;
+                        int slot = (int)((seq - 1) & Mask);
+                        long t = Thread.VolatileRead(ref _ticks[slot]);
+                        if ((Interlocked.Read(ref _writeSeq) - seq) < (Capacity - 2)
+                            && Interlocked.Read(ref _minValidSeq) == minValid)
+                        {
+                            return t;
+                        }
+                    }
+                    return long.MinValue;
+                }
+            }
+
+            // Total samples pushed since construction (saturating counter; never resets).
+            public long Count
+            {
+                get { return Interlocked.Read(ref _writeSeq); }
+            }
+
+            // Resample the drive position at targetTicks (QPC epoch). Respects gesture
+            // boundaries (gaps > 50 ms), computes velocity over >= 4 ms, clamps velocity to
+            // +/- 2 * MaxAbsReleaseVelocity, and snaps to newest with zero velocity once the
+            // finger has been idle past maxExtrapTicks. Retries up to 3 times on concurrent
+            // wrap/reset. Output: resampled progress in prog, derivative in dProgPerTick.
+            public bool Sample(long targetTicks, long maxExtrapTicks, out double prog, out double dProgPerTick)
+            {
+                prog = 0.0;
+                dProgPerTick = 0.0;
+                const int maxCount = Capacity - 2;
+
+                for (int attempt = 0; attempt < 3; attempt++)
+                {
+                    long seq = Interlocked.Read(ref _writeSeq);
+                    long minValid = Interlocked.Read(ref _minValidSeq);
+                    if (seq <= minValid) return false;
+
+                    long available = seq - minValid;
+                    int n = available < maxCount ? (int)available : maxCount;
+                    int newest = (int)((seq - 1) & Mask);
+                    int maxKRead = 0;
+                    long newestTicks = Thread.VolatileRead(ref _ticks[newest]);
+                    double newestProg = BitConverter.Int64BitsToDouble(Thread.VolatileRead(ref _progBits[newest]));
+
+                    double localProg = newestProg;
+                    double localSlope = 0.0;
+
+                    if (n == 1)
+                    {
+                        localProg = newestProg;
+                        localSlope = 0.0;
+                    }
+                    else
+                    {
+                        // Compute velocity over a small window (>= 4 ms) without crossing any
+                        // stale gesture gap (> 50 ms).
+                        double slope = 0.0;
+                        long prevHiTicks = newestTicks;
+                        long velRefTicks = newestTicks;
+                        double velRefProg = newestProg;
+                        bool haveVelRef = false;
+                        for (int k = 1; k < n; k++)
+                        {
+                            if (k > maxKRead) maxKRead = k;
+                            int idx = (int)((seq - 1 - k) & Mask);
+                            long tk = Thread.VolatileRead(ref _ticks[idx]);
+                            double pk = BitConverter.Int64BitsToDouble(Thread.VolatileRead(ref _progBits[idx]));
+                            if ((prevHiTicks - tk) > StaleTicks)
+                            {
+                                break;
+                            }
+                            velRefTicks = tk;
+                            velRefProg = pk;
+                            haveVelRef = true;
+                            prevHiTicks = tk;
+                            if ((newestTicks - tk) >= MinVelSpanTicks)
+                            {
+                                break;
+                            }
+                        }
+                        if (haveVelRef)
+                        {
+                            long span = newestTicks - velRefTicks;
+                            if (span > 0)
+                            {
+                                slope = (newestProg - velRefProg) / span;
+                                if (slope > MaxSlopePerTick) slope = MaxSlopePerTick;
+                                else if (slope < -MaxSlopePerTick) slope = -MaxSlopePerTick;
+                            }
+                        }
+
+                        if (targetTicks >= newestTicks)
+                        {
+                            long dt = targetTicks - newestTicks;
+                            if (maxExtrapTicks > 0 && dt > maxExtrapTicks)
+                            {
+                                // Stationary-finger / idle cap: snap cleanly with zero velocity.
+                                localProg = newestProg;
+                                localSlope = 0.0;
+                            }
+                            else
+                            {
+                                localProg = newestProg + slope * dt;
+                                localSlope = slope;
+                            }
+                        }
+                        else
+                        {
+                            // Scan older pairs (newest-to-oldest) for the bracket containing
+                            // targetTicks, stopping at any stale gesture boundary.
+                            long hiTicks = newestTicks;
+                            double hiProg = newestProg;
+                            bool bracketed = false;
+                            for (int k = 1; k < n; k++)
+                            {
+                                if (k > maxKRead) maxKRead = k;
+                                int loIdx = (int)((seq - 1 - k) & Mask);
+                                long loTicks = Thread.VolatileRead(ref _ticks[loIdx]);
+                                double loProg = BitConverter.Int64BitsToDouble(Thread.VolatileRead(ref _progBits[loIdx]));
+                                if ((hiTicks - loTicks) > StaleTicks)
+                                {
+                                    localProg = hiProg;
+                                    localSlope = 0.0;
+                                    bracketed = true;
+                                    break;
+                                }
+                                if (targetTicks >= loTicks)
+                                {
+                                    long segSpan = hiTicks - loTicks;
+                                    if (segSpan <= 0)
+                                    {
+                                        localProg = hiProg;
+                                        localSlope = 0.0;
+                                    }
+                                    else
+                                    {
+                                        double t = (double)(targetTicks - loTicks) / segSpan;
+                                        localProg = loProg + (hiProg - loProg) * t;
+                                        double segSlope = (hiProg - loProg) / segSpan;
+                                        if (segSlope > MaxSlopePerTick) segSlope = MaxSlopePerTick;
+                                        else if (segSlope < -MaxSlopePerTick) segSlope = -MaxSlopePerTick;
+                                        localSlope = segSlope;
+                                    }
+                                    bracketed = true;
+                                    break;
+                                }
+                                hiTicks = loTicks;
+                                hiProg = loProg;
+                            }
+                            if (!bracketed)
+                            {
+                                localProg = hiProg;
+                                localSlope = 0.0;
+                            }
+                        }
+                    }
+
+                    long afterSeq = Interlocked.Read(ref _writeSeq);
+                    if (afterSeq >= seq
+                        && (afterSeq - seq) < (Capacity - 1 - maxKRead)
+                        && Interlocked.Read(ref _minValidSeq) == minValid)
+                    {
+                        prog = localProg;
+                        dProgPerTick = localSlope;
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+        }
+
         // ---- Window Item & Candidate ----
 
         private sealed class WindowCandidate
@@ -1312,11 +2184,8 @@ namespace WinExposeOverlay
             // Acrylic blur, so we BitBlt the live composited strip before the host is
             // shown and slide a tiny borderless layered curtain window instead of the
             // blur-less DWM _taskbarThumb.
-            private Form _tbCurtainForm;
+            private TbCurtainForm _tbCurtainForm;
             private IntPtr _tbCurtainHwnd;
-            private IntPtr _tbCurtainDc;
-            private IntPtr _tbCurtainBmp;
-            private IntPtr _tbCurtainOldBmp;
             private int _tbCurtainW, _tbCurtainH;
             private int _tbCurtainX, _tbCurtainY;
             private int _lastTbAlpha = -1;
@@ -1326,8 +2195,6 @@ namespace WinExposeOverlay
             // preserved). Docked edge is resolved once at open: axis is -1/0/+1 per X/Y.
             private int _tbSlideAxisX;
             private int _tbSlideAxisY;
-            private int _lastTbOffX = int.MinValue;
-            private int _lastTbOffY = int.MinValue;
 
             // Animation state (shared safely with the DwmFlush worker).
             private readonly object _driveLock = new object();
@@ -1343,25 +2210,60 @@ namespace WinExposeOverlay
             private int _closingDragEvalFlag;
             private long _settledDriveSeq;
             private long _lastAnimDriveSeq;
+            private long _closeResamplerSeq = -1;
+            // Reusable DWM frame snapshot buffer: grown only when the item count rises,
+            // so ApplyDwmFrameLocked allocates zero bytes on the 100 Hz animation path.
+            private DwmFrameSnap[] _snapBuf;
             private volatile int _settleSeq;
             private int _lastAnimSettleSeq;
             private double _prog;
             private double _target;
             private double _goal;
             private double _velocity;
+            private double _maxTravelPx = 1000.0;
             private bool _restoreFocus = true;
             private IntPtr _pickedWindow;
             private volatile bool _hasPickedWindow;
             private volatile int _hoverIndex = -1;
             private long _hoverWindowRaw;
             private volatile bool _hoverClose;
-            private double _lastRenderedProg = -999.0;
             private int _lastRenderedHover = -2;
             private bool _lastRenderedHoverClose;
             private bool _lastRenderedIcons;
             private int _lastRenderedCount = -1;
+            // Coalesce chrome redraw posts: at most one RenderChromeIfNeeded delegate is
+            // ever queued on the STA UI thread at a time (0 = idle, 1 = one post in flight).
+            private int _chromeRedrawQueued;
+            private int _chromeRedrawForce;
+            // Zero-raster chrome fade state. _chromeBitmapReady is set once the full chrome
+            // bitmap has been rasterized at its resting positions; while it is set and
+            // _chromeContentDirty is false, the opacity fade is driven entirely by
+            // SetOpacityFast (no GDI+ re-raster). Any content change (hover, close-button
+            // hover, async icon load, window removed) sets _chromeContentDirty to force one
+            // full re-raster at the next redraw.
+            private volatile bool _chromeBitmapReady;
+            private volatile bool _chromeContentDirty;
             private string _lastLayoutSummary = string.Empty;
             private string _lastSourceSummary = string.Empty;
+            // Per-step open timing (ms), measured on the open path and surfaced to BeginInternal.
+            private double _taskbarSetupMs;
+            private double _layoutMs;
+
+            // Phase 0 per-frame telemetry, accumulated on the animation thread and summarized
+            // on session close. _perfRenderMs holds per-frame ApplyDwmFrame durations and
+            // _perfFlushMs holds per-frame DwmFlush intervals (both in ms); samples past
+            // PerfCap are dropped so the arrays allocate once. _perfInSamples counts resampler
+            // pushes consumed; _perfDwmMissed/_perfDwmDropped track DWM composition deltas.
+            private const int PerfCap = 4096;
+            private readonly double[] _perfRenderMs = new double[PerfCap];
+            private readonly double[] _perfFlushMs = new double[PerfCap];
+            private int _perfRenderCount;
+            private int _perfFlushCount;
+            private int _perfFrameCount;
+            private long _perfInSamples;
+            private ulong _perfDwmMissed;
+            private ulong _perfDwmDropped;
+            private bool _perfLogged;
 
             // Cached fonts and brushes for crisp GDI+ chrome rendering.
             private readonly Font _headerFont;
@@ -1371,6 +2273,7 @@ namespace WinExposeOverlay
             // Win32 idle safety watchdog.
             private System.Windows.Forms.Timer _watchdog;
             private int _openedTick;
+            private double _bgBuildMs;
 
             // Window count snapshot for logging.
             public bool IsAppOnly
@@ -1435,6 +2338,26 @@ namespace WinExposeOverlay
                 get { return _lastSourceSummary; }
             }
 
+            public double TaskbarSetupMs
+            {
+                get { return _taskbarSetupMs; }
+            }
+
+            public double BgBuildMs
+            {
+                get { return _bgBuildMs; }
+            }
+
+            internal void LogMessage(string message)
+            {
+                _owner.Log(message);
+            }
+
+            public double LayoutMs
+            {
+                get { return _layoutMs; }
+            }
+
             public bool Closing
             {
                 get { return _closing; }
@@ -1467,8 +2390,7 @@ namespace WinExposeOverlay
                 bool startDriven,
                 bool startOpen,
                 List<WindowCandidate> candidates,
-                IntPtr desktopHwnd,
-                Bitmap blurredBg)
+                IntPtr desktopHwnd)
             {
                 _owner = owner;
                 _monitor = monitor;
@@ -1480,7 +2402,7 @@ namespace WinExposeOverlay
                 _previousFg = previousFg;
                 _driven = startDriven;
                 _desktopHwnd = desktopHwnd;
-                _blurredBg = blurredBg;
+                _blurredBg = null;
                 long initSeq = Interlocked.Read(ref owner._driveSeq);
                 _settledDriveSeq = initSeq;
                 _lastAnimDriveSeq = initSeq;
@@ -1546,27 +2468,44 @@ namespace WinExposeOverlay
                 // WindowScatter trick: height - 1 avoids Windows fullscreen heuristics.
                 int overlayH = Math.Max(1, _monitor.Height - 1);
 
-                _hostForm = new ExposeHostForm(this);
-                _hostForm.Bounds = new Rectangle(-32000, -32000, _monitor.Width, overlayH);
+                _hostForm = _owner.AcquireHostForm(this, _monitor.Left, _monitor.Top, _monitor.Width, overlayH);
                 _hostHwnd = _hostForm.Handle;
 
                 // Disable Windows 11 rounded corners on the fullscreen overlay host.
                 int noRound = ExposeNative.DWMWCP_DONOTROUND;
                 ExposeNative.DwmSetWindowAttributeInt(_hostHwnd, ExposeNative.DWMWA_WINDOW_CORNER_PREFERENCE, ref noRound, 4);
 
-                // Start completely transparent until thumbnails are registered off-screen.
+                // Start completely transparent until thumbnails are registered.
                 _lastHostAlpha = 0;
                 ExposeNative.SetLayeredWindowAttributes(_hostHwnd, 0, 0, ExposeNative.LWA_ALPHA);
 
                 // 1) Register live desktop thumbnail FIRST so it sits behind all window thumbnails.
                 RegisterDesktopThumbnail();
 
+                // Only build the blurred backdrop fallback when no live desktop thumbnail is
+                // available (when _hasDesktopThumb is true the live desktop covers the host
+                // opaquely and _blurredBg is never painted).
+                if (!_hasDesktopThumb)
+                {
+                    long tBgBuildStart = Stopwatch.GetTimestamp();
+                    _blurredBg = _owner.GetOrBuildBackdropBitmap(_monitor.Width, _monitor.Height, _darkMode, true);
+                    _bgBuildMs = (Stopwatch.GetTimestamp() - tBgBuildStart) * (1000.0 / Stopwatch.Frequency);
+                }
+                else
+                {
+                    _blurredBg = null;
+                    _bgBuildMs = 0.0;
+                }
+
+                // With a live desktop thumbnail the host is covered opaquely, so drop the
+                // hidden full-screen WinForms double-buffer back-buffer (see the host form).
+                _hostForm.SetDesktopThumbDoubleBuffering(_hasDesktopThumb);
+
                 // 2) Register every window thumbnail FORWARD (bottom-to-top: _items[0] backmost
                 //    first, _items[Count-1] frontmost last) so DWM composites the exact real
                 //    desktop Z-order. Query DwmQueryThumbnailSourceSize for proportional DPI scaling.
                 int validActiveCount = 0;
                 bool hasFullscreenCover = false;
-                StringBuilder zLog = new StringBuilder();
                 lock (_itemsLock)
                 {
                     List<ExposeItem> registered = new List<ExposeItem>(_items.Count);
@@ -1604,29 +2543,9 @@ namespace WinExposeOverlay
                             {
                                 validActiveCount++;
                             }
-
-                            if (zLog.Length > 0) zLog.Append(" | ");
-                            string sn = it.ProcessName ?? "App";
-                            if (sn.Length > 14) sn = sn.Substring(0, 14);
-                            zLog.Append(string.Format(
-                                "[{0}:{1}{2}] outer=({3},{4},{5},{6}) frame=({7},{8},{9},{10}) srcSz={11}x{12} src=({13},{14},{15},{16})",
-                                registered.Count - 1,
-                                sn,
-                                it.IsBackgroundOnly ? ":bg" : string.Empty,
-                                it.OuterRect.Left,
-                                it.OuterRect.Top,
-                                it.OuterRect.Right,
-                                it.OuterRect.Bottom,
-                                it.FrameRect.Left,
-                                it.FrameRect.Top,
-                                it.FrameRect.Right,
-                                it.FrameRect.Bottom,
-                                it.SourceSize.cx,
-                                it.SourceSize.cy,
-                                it.Source.Left,
-                                it.Source.Top,
-                                it.Source.Right,
-                                it.Source.Bottom));
+                            // Hot-path logging removed: the 17-arg per-window string.Format that
+                            // used to run here is rebuilt off the critical open path by
+                            // BuildSourceSummary() after the overlay is shown.
                         }
                     }
                     _items.Clear();
@@ -1656,6 +2575,7 @@ namespace WinExposeOverlay
                 //     Acrylic blur is preserved. Only register the DWM taskbar thumbnail as a fallback
                 //     when the curtain capture did not succeed, so _taskbarThumb is never orphaned on
                 //     top at opacity 255 behind the curtain.
+                Stopwatch tbSw = Stopwatch.StartNew();
                 TryCaptureTaskbarCurtain(!hasFullscreenCover);
                 if (!hasFullscreenCover && !_hasTbCurtain)
                 {
@@ -1664,15 +2584,30 @@ namespace WinExposeOverlay
                         RegisterTaskbarThumbnailLocked();
                     }
                 }
+                tbSw.Stop();
+                _taskbarSetupMs = tbSw.Elapsed.TotalMilliseconds;
 
-                _lastSourceSummary = string.Format(
-                    "ExposeZOrder(b->t): {0} | taskbar={1} fsCover={2}",
-                    zLog.ToString(),
-                    _hasTaskbarThumb ? string.Format("({0:F0},{1:F0} {2:F0}x{3:F0})", _taskbarFrom.X, _taskbarFrom.Y, _taskbarFrom.Width, _taskbarFrom.Height) : "none",
-                    hasFullscreenCover);
 
                 // 3) Compute balanced, aspect-preserving Expose grid layout (active items only).
                 ComputeLayout();
+
+                // Precompute max window edge displacement (physical px) for sub-pixel close settle.
+                double maxTravel = 200.0;
+                lock (_itemsLock)
+                {
+                    for (int i = 0; i < _items.Count; i++)
+                    {
+                        ExposeItem it = _items[i];
+                        if (it.Dead || it.IsBackgroundOnly) continue;
+                        double dL = Math.Abs((double)it.To.Left - (double)it.From.Left);
+                        double dT = Math.Abs((double)it.To.Top - (double)it.From.Top);
+                        double dR = Math.Abs((double)it.To.Right - (double)it.From.Right);
+                        double dB = Math.Abs((double)it.To.Bottom - (double)it.From.Bottom);
+                        double d = Math.Max(Math.Max(dL, dT), Math.Max(dR, dB));
+                        if (d > maxTravel) maxTravel = d;
+                    }
+                }
+                _maxTravelPx = maxTravel;
 
                 // 4) Position thumbnails at progress = 0.0 (their exact real desktop positions).
                 ApplyDwmFrame(0.0);
@@ -1685,7 +2620,10 @@ namespace WinExposeOverlay
                 _openedTick = Environment.TickCount;
                 try
                 {
-                    _hostForm.Show();
+                    if (!_hostForm.Visible)
+                    {
+                        _hostForm.Show();
+                    }
                     ExposeNative.SetWindowPos(
                         _hostHwnd,
                         ExposeNative.HWND_TOPMOST,
@@ -1714,10 +2652,21 @@ namespace WinExposeOverlay
                         (byte)_lastHostAlpha,
                         ExposeNative.LWA_ALPHA);
 
-                    // 6) Create owned click-through ChromeForm right above host thumbnails.
-                    _chromeForm = new ExposeChromeForm(_monitor.Left, _monitor.Top, _monitor.Width, overlayH, _owner.AppTitle);
+                    // 6) Acquire owned click-through ChromeForm right above host thumbnails.
+                    if (_closing || _hostForm == null)
+                    {
+                        return false;
+                    }
+                    _chromeForm = _owner.AcquireChromeForm(_monitor.Width, overlayH, _monitor.Left, _monitor.Top);
                     _chromeHwnd = _chromeForm.Handle;
-                    _chromeForm.Show(_hostForm);
+                    if (_chromeForm.Owner != _hostForm)
+                    {
+                        _chromeForm.Owner = _hostForm;
+                    }
+                    if (!_chromeForm.Visible)
+                    {
+                        _chromeForm.Show();
+                    }
                     ExposeNative.SetWindowPos(
                         _chromeHwnd,
                         ExposeNative.HWND_TOPMOST,
@@ -1727,19 +2676,25 @@ namespace WinExposeOverlay
                         overlayH,
                         ExposeNative.SWP_NOACTIVATE | ExposeNative.SWP_SHOWWINDOW);
 
-                    // Activate host with ForceForeground so the background tray process
-                    // defeats Windows' foreground lock and Esc / Enter / Deactivate work reliably (P1-7).
+                    // Synchronously promote host to foreground so Shell_TrayWnd drops behind
+                    // the overlay immediately and Esc / Enter / Deactivate work reliably.
                     _openedTick = Environment.TickCount;
-                    ForceForeground(_hostHwnd, false);
+                    ForceForeground(_hostHwnd, true);
                     if (_hostForm != null && !_hostForm.IsDisposed)
                     {
                         _hostForm.Activate();
                     }
 
-                    // Enforce strict Z-order after activation: ChromeForm > TbCurtainForm > HostForm.
-                    // Raise the taskbar curtain to topmost at its exact captured screen bounds
-                    // (pixel-exact across mixed-DPI monitors), then re-assert the chrome strictly
-                    // above it so the curtain never occludes chrome and never sinks behind the host.
+                    // Re-assert strict bottom-to-top topmost Z-order after activation:
+                    // HostForm (above Shell_TrayWnd) < TbCurtainForm < ChromeForm.
+                    ExposeNative.SetWindowPos(
+                        _hostHwnd,
+                        ExposeNative.HWND_TOPMOST,
+                        _monitor.Left,
+                        _monitor.Top,
+                        _monitor.Width,
+                        overlayH,
+                        ExposeNative.SWP_SHOWWINDOW);
                     if (_hasTbCurtain && _tbCurtainHwnd != IntPtr.Zero)
                     {
                         ExposeNative.SetWindowPos(
@@ -1750,14 +2705,14 @@ namespace WinExposeOverlay
                             _tbCurtainW,
                             _tbCurtainH,
                             ExposeNative.SWP_NOACTIVATE | ExposeNative.SWP_SHOWWINDOW);
-                        if (_chromeHwnd != IntPtr.Zero)
-                        {
-                            ExposeNative.SetWindowPos(
-                                _chromeHwnd,
-                                ExposeNative.HWND_TOPMOST,
-                                0, 0, 0, 0,
-                                ExposeNative.SWP_NOACTIVATE | ExposeNative.SWP_NOMOVE | ExposeNative.SWP_NOSIZE);
-                        }
+                    }
+                    if (_chromeHwnd != IntPtr.Zero)
+                    {
+                        ExposeNative.SetWindowPos(
+                            _chromeHwnd,
+                            ExposeNative.HWND_TOPMOST,
+                            0, 0, 0, 0,
+                            ExposeNative.SWP_NOACTIVATE | ExposeNative.SWP_NOMOVE | ExposeNative.SWP_NOSIZE | ExposeNative.SWP_SHOWWINDOW);
                     }
                 }
                 finally
@@ -1766,6 +2721,7 @@ namespace WinExposeOverlay
                 }
                 if (_closing || _hostForm == null)
                 {
+                    CleanupResources();
                     return false;
                 }
 
@@ -1778,7 +2734,7 @@ namespace WinExposeOverlay
                 _animThread = new Thread(AnimLoop);
                 _animThread.IsBackground = true;
                 _animThread.Name = _owner.AppTitle + "ExposeAnim";
-                _animThread.Priority = ThreadPriority.AboveNormal;
+                try { _animThread.Priority = ThreadPriority.Highest; } catch { }
                 _animThread.Start();
 
                 // Start 1.5s drag-safety watchdog (borrowed from MacDock/GestureOverview.cs).
@@ -1793,8 +2749,58 @@ namespace WinExposeOverlay
                 iconThread.Name = _owner.AppTitle + "ExposeIcons";
                 iconThread.Start();
 
-                RenderChromeIfNeeded(true);
+                // Deferred initial full chrome raster: queue one forced redraw right after
+                // showing so the single full-opacity chrome bitmap is rasterized ONCE at the
+                // resting positions and presented at currentOpacity (== 0 while _prog < 0.72),
+                // warming it in DWM VRAM before _prog reaches 0.72. From then on the fade is
+                // driven entirely by SetOpacityFast with zero GDI+ re-raster.
+                _chromeBitmapReady = false;
+                _chromeContentDirty = false;
+                QueueChromeRedraw(true);
                 return true;
+            }
+
+            // Rebuilds the detailed ExposeZOrder debug line from the registered _items off the
+            // hot path. Produces the identical token layout the old in-loop formatter emitted.
+            internal void BuildSourceSummary()
+            {
+                bool hasFullscreenCover = _initialHasFullscreenCover;
+                StringBuilder zLog = new StringBuilder();
+                lock (_itemsLock)
+                {
+                    for (int i = 0; i < _items.Count; i++)
+                    {
+                        ExposeItem it = _items[i];
+                        if (zLog.Length > 0) zLog.Append(" | ");
+                        string sn = it.ProcessName ?? "App";
+                        if (sn.Length > 14) sn = sn.Substring(0, 14);
+                        zLog.Append(string.Format(
+                            "[{0}:{1}{2}] outer=({3},{4},{5},{6}) frame=({7},{8},{9},{10}) srcSz={11}x{12} src=({13},{14},{15},{16})",
+                            i,
+                            sn,
+                            it.IsBackgroundOnly ? ":bg" : string.Empty,
+                            it.OuterRect.Left,
+                            it.OuterRect.Top,
+                            it.OuterRect.Right,
+                            it.OuterRect.Bottom,
+                            it.FrameRect.Left,
+                            it.FrameRect.Top,
+                            it.FrameRect.Right,
+                            it.FrameRect.Bottom,
+                            it.SourceSize.cx,
+                            it.SourceSize.cy,
+                            it.Source.Left,
+                            it.Source.Top,
+                            it.Source.Right,
+                            it.Source.Bottom));
+                    }
+                }
+
+                _lastSourceSummary = string.Format(
+                    "ExposeZOrder(b->t): {0} | taskbar={1} fsCover={2}",
+                    zLog.ToString(),
+                    _hasTaskbarThumb ? string.Format("({0:F0},{1:F0} {2:F0}x{3:F0})", _taskbarFrom.X, _taskbarFrom.Y, _taskbarFrom.Width, _taskbarFrom.Height) : "none",
+                    hasFullscreenCover);
             }
 
             private static bool IsFullscreenCover(ExposeNative.RECT frameRect, MonitorInfo monitor)
@@ -2123,75 +3129,45 @@ namespace WinExposeOverlay
                     tbH = maxH;
                 }
 
-                IntPtr screenDc = ExposeNative.GetDC(IntPtr.Zero);
-                if (screenDc == IntPtr.Zero)
+                // Fast path: reuse the cross-session cached composited strip when it matches
+                // this taskbar rect and is fresh (< 60 s), skipping the blocking CAPTUREBLT
+                // entirely (~0.1 ms instead of 40-91 ms). Cache miss falls through to a
+                // synchronous CAPTUREBLT below, which also refreshes the cache.
+                int[] cachedPixels = _owner.TryGetCachedTaskbarCapture(tbScreenL, tbScreenT, tbW, tbH);
+                if (cachedPixels != null)
+                {
+                    ResolveCurtainGeometryAndAxis(tbScreenL, tbScreenT, tbW, tbH);
+                    if (BuildAndShowCurtain(cachedPixels, tbScreenL, tbScreenT, tbW, tbH))
+                    {
+                        return;
+                    }
+                    // Build failed on the cached path: reset and fall through to CAPTUREBLT.
+                    _hasTbCurtain = false;
+                }
+
+                // Cache miss: synchronous CAPTUREBLT into an int[] (also refreshes the cache
+                // for the next open), then build the curtain from those pixels. Capturing to a
+                // pixel buffer unifies the cache-hit and cache-miss build on the pixel ctor.
+                int[] freshPixels = CaptureTaskbarPixels(tbScreenL, tbScreenT, tbW, tbH);
+                if (freshPixels == null)
                 {
                     return;
                 }
+                _owner.StoreTaskbarCapture(freshPixels, tbW, tbH, tbScreenL, tbScreenT);
+                ResolveCurtainGeometryAndAxis(tbScreenL, tbScreenT, tbW, tbH);
+                BuildAndShowCurtain(freshPixels, tbScreenL, tbScreenT, tbW, tbH);
+            }
 
-                IntPtr memDc = IntPtr.Zero;
-                IntPtr memBmp = IntPtr.Zero;
-                IntPtr oldBmp = IntPtr.Zero;
-                bool ok = false;
-                try
-                {
-                    memDc = ExposeNative.CreateCompatibleDC(screenDc);
-                    if (memDc == IntPtr.Zero)
-                    {
-                        return;
-                    }
-                    memBmp = ExposeNative.CreateCompatibleBitmap(screenDc, tbW, tbH);
-                    if (memBmp == IntPtr.Zero)
-                    {
-                        return;
-                    }
-                    oldBmp = ExposeNative.SelectObject(memDc, memBmp);
-                    if (oldBmp == IntPtr.Zero)
-                    {
-                        return;
-                    }
-                    // CAPTUREBLT grabs the layered/composited Acrylic pixels exactly as shown.
-                    if (!ExposeNative.BitBlt(
-                        memDc, 0, 0, tbW, tbH,
-                        screenDc, tbScreenL, tbScreenT,
-                        ExposeNative.SRCCOPY | ExposeNative.CAPTUREBLT))
-                    {
-                        return;
-                    }
-                    ok = true;
-                }
-                finally
-                {
-                    ExposeNative.ReleaseDC(IntPtr.Zero, screenDc);
-                    if (!ok)
-                    {
-                        if (oldBmp != IntPtr.Zero && memDc != IntPtr.Zero)
-                        {
-                            try { ExposeNative.SelectObject(memDc, oldBmp); } catch { }
-                        }
-                        if (memBmp != IntPtr.Zero)
-                        {
-                            try { ExposeNative.DeleteObject(memBmp); } catch { }
-                        }
-                        if (memDc != IntPtr.Zero)
-                        {
-                            try { ExposeNative.DeleteDC(memDc); } catch { }
-                        }
-                    }
-                }
-
-                _tbCurtainDc = memDc;
-                _tbCurtainBmp = memBmp;
-                _tbCurtainOldBmp = oldBmp;
+            // Resolves the curtain geometry fields and the docked-edge slide axis from the
+            // intersected taskbar screen rect. The edge the strip hugs is the slide-out
+            // direction (bottom is the Win11 default).
+            private void ResolveCurtainGeometryAndAxis(int tbScreenL, int tbScreenT, int tbW, int tbH)
+            {
                 _tbCurtainW = tbW;
                 _tbCurtainH = tbH;
                 _tbCurtainX = tbScreenL;
                 _tbCurtainY = tbScreenT;
 
-                // Resolve the docked edge once so the curtain slides straight off that
-                // edge (down/up/left/right) instead of fading. Compare the taskbar
-                // strip against the monitor rect: the edge it hugs is the slide-out
-                // direction. Bottom is the Win11 default.
                 _tbSlideAxisX = 0;
                 _tbSlideAxisY = 0;
                 int tbDistLeft = tbScreenL - _monitor.Left;
@@ -2200,7 +3176,6 @@ namespace WinExposeOverlay
                 int tbDistBottom = _monitor.Bottom - (tbScreenT + tbH);
                 if (tbW >= tbH)
                 {
-                    // Horizontal strip: docked on the top or bottom edge.
                     if (tbDistTop < tbDistBottom)
                     {
                         _tbSlideAxisY = -1;
@@ -2212,7 +3187,6 @@ namespace WinExposeOverlay
                 }
                 else
                 {
-                    // Vertical strip: docked on the left or right edge.
                     if (tbDistLeft <= tbDistRight)
                     {
                         _tbSlideAxisX = -1;
@@ -2222,22 +3196,54 @@ namespace WinExposeOverlay
                         _tbSlideAxisX = 1;
                     }
                 }
-                // Frame 0 starts at rest, exactly over the real taskbar, zero jump.
-                _lastTbOffX = 0;
-                _lastTbOffY = 0;
+            }
 
+            // Builds the curtain window from pre-captured pixels, parents it to the host,
+            // shows it without activation, resolves the zero-byte-move eligibility, and
+            // presents the initial resting frame. Returns true on success. On failure it
+            // disposes cleanly and leaves _hasTbCurtain = false so the DWM fallback runs.
+            private bool BuildAndShowCurtain(int[] pixels, int tbScreenL, int tbScreenT, int tbW, int tbH)
+            {
                 try
                 {
-                    _tbCurtainForm = new TbCurtainForm(this, tbW, tbH);
+                    _tbCurtainForm = new TbCurtainForm(this, tbW, tbH, pixels);
+                    if (!_tbCurtainForm.IsSurfaceValid)
+                    {
+                        try { _tbCurtainForm.Dispose(); } catch { }
+                        _tbCurtainForm = null;
+                        _tbCurtainHwnd = IntPtr.Zero;
+                        _tbCurtainW = 0;
+                        _tbCurtainH = 0;
+                        _tbCurtainX = 0;
+                        _tbCurtainY = 0;
+                        _hasTbCurtain = false;
+                        return false;
+                    }
+
                     _tbCurtainForm.StartPosition = FormStartPosition.Manual;
                     _tbCurtainForm.ShowInTaskbar = false;
                     _tbCurtainForm.Bounds = new Rectangle(tbScreenL, tbScreenT, tbW, tbH);
                     _tbCurtainHwnd = _tbCurtainForm.Handle;
 
-                    ExposeNative.SetLayeredWindowAttributes(_tbCurtainHwnd, 0, 255, ExposeNative.LWA_ALPHA);
+                    // Lock the curtain as a Win32 owned window of the host so the Z-order
+                    // (ChromeForm > TbCurtainForm > HostForm) survives activation changes.
+                    if (_hostHwnd != IntPtr.Zero && _tbCurtainHwnd != IntPtr.Zero)
+                    {
+                        ExposeNative.SetWindowLongPtr(_tbCurtainHwnd, ExposeNative.GWLP_HWNDPARENT, _hostHwnd);
+                    }
+
                     ExposeNative.ShowWindow(_tbCurtainHwnd, ExposeNative.SW_SHOWNOACTIVATE);
+                    // Resolve once per session whether an adjacent monitor borders the docked
+                    // edge. If none does, the full-height strip can slide off-screen via a
+                    // zero-byte position-only move instead of re-uploading a clipped DIB.
+                    _tbCurtainForm.SetCanZeroByteMove(!AdjacentMonitorBordersTaskbarEdge());
+                    // Present the initial resting frame via UpdateLayeredWindow so the curtain
+                    // starts crisp and opaque at p = 0.0 with zero flash.
+                    byte initialAlpha = _tbCurtainSuppressed ? (byte)0 : (byte)255;
+                    _tbCurtainForm.UpdateSlide(_tbCurtainX, _tbCurtainY, _tbCurtainW, _tbCurtainH, 0, 0, initialAlpha);
                     _hasTbCurtain = true;
-                    _lastTbAlpha = 255;
+                    _lastTbAlpha = initialAlpha;
+                    return true;
                 }
                 catch (Exception ex)
                 {
@@ -2247,40 +3253,63 @@ namespace WinExposeOverlay
                         try { _tbCurtainForm.Dispose(); } catch { }
                         _tbCurtainForm = null;
                     }
-                    if (_tbCurtainDc != IntPtr.Zero)
-                    {
-                        if (_tbCurtainOldBmp != IntPtr.Zero)
-                        {
-                            try { ExposeNative.SelectObject(_tbCurtainDc, _tbCurtainOldBmp); } catch { }
-                            _tbCurtainOldBmp = IntPtr.Zero;
-                        }
-                        if (_tbCurtainBmp != IntPtr.Zero)
-                        {
-                            try { ExposeNative.DeleteObject(_tbCurtainBmp); } catch { }
-                            _tbCurtainBmp = IntPtr.Zero;
-                        }
-                        try { ExposeNative.DeleteDC(_tbCurtainDc); } catch { }
-                        _tbCurtainDc = IntPtr.Zero;
-                    }
                     _tbCurtainHwnd = IntPtr.Zero;
                     _tbCurtainW = 0;
                     _tbCurtainH = 0;
                     _tbCurtainX = 0;
                     _tbCurtainY = 0;
                     _hasTbCurtain = false;
+                    return false;
                 }
             }
 
-            // Paints the captured taskbar strip 1:1 with zero flicker (double-buffered form).
-            internal void PaintTbCurtain(IntPtr destDc)
+            // True when another monitor's bounds abut the docked taskbar edge (the edge the
+            // curtain slides toward). When false, the curtain can slide fully off-screen with
+            // a zero-byte position-only move and never bleed onto an adjacent display.
+            private bool AdjacentMonitorBordersTaskbarEdge()
             {
-                if (_tbCurtainDc == IntPtr.Zero || destDc == IntPtr.Zero)
+                try
                 {
-                    return;
+                    Screen[] screens = Screen.AllScreens;
+                    if (screens == null || screens.Length <= 1)
+                    {
+                        return false;
+                    }
+                    for (int i = 0; i < screens.Length; i++)
+                    {
+                        Rectangle b = screens[i].Bounds;
+                        // Skip this monitor itself.
+                        if (b.Left == _monitor.Left && b.Top == _monitor.Top
+                            && b.Right == _monitor.Right && b.Bottom == _monitor.Bottom)
+                        {
+                            continue;
+                        }
+                        if (_tbSlideAxisY > 0 && b.Top >= _monitor.Bottom - 2
+                            && b.Right > _monitor.Left && b.Left < _monitor.Right)
+                        {
+                            return true; // monitor below a bottom-docked taskbar
+                        }
+                        if (_tbSlideAxisY < 0 && b.Bottom <= _monitor.Top + 2
+                            && b.Right > _monitor.Left && b.Left < _monitor.Right)
+                        {
+                            return true; // monitor above a top-docked taskbar
+                        }
+                        if (_tbSlideAxisX > 0 && b.Left >= _monitor.Right - 2
+                            && b.Bottom > _monitor.Top && b.Top < _monitor.Bottom)
+                        {
+                            return true; // monitor right of a right-docked taskbar
+                        }
+                        if (_tbSlideAxisX < 0 && b.Right <= _monitor.Left + 2
+                            && b.Bottom > _monitor.Top && b.Top < _monitor.Bottom)
+                        {
+                            return true; // monitor left of a left-docked taskbar
+                        }
+                    }
                 }
-                ExposeNative.BitBlt(
-                    destDc, 0, 0, _tbCurtainW, _tbCurtainH,
-                    _tbCurtainDc, 0, 0, ExposeNative.SRCCOPY);
+                catch
+                {
+                }
+                return false;
             }
 
             private bool RegisterTaskbarThumbnailLocked()
@@ -2374,8 +3403,6 @@ namespace WinExposeOverlay
                         _tbSlideAxisX = 1;
                     }
                 }
-                _lastTbOffX = 0;
-                _lastTbOffY = 0;
                 return true;
             }
 
@@ -2451,10 +3478,11 @@ namespace WinExposeOverlay
                     // blur-less DWM _taskbarThumb (it would replace the real Acrylic blur).
                     _tbCurtainSuppressed = suppressTaskbarForFullscreen;
                     if (_tbCurtainSuppressed
-                        && _tbCurtainHwnd != IntPtr.Zero
+                        && _tbCurtainForm != null
+                        && !_tbCurtainForm.IsDisposed
                         && _lastTbAlpha != 0)
                     {
-                        ExposeNative.SetLayeredWindowAttributes(_tbCurtainHwnd, 0, 0, ExposeNative.LWA_ALPHA);
+                        _tbCurtainForm.UpdateSlide(_tbCurtainX, _tbCurtainY, 1, 1, 0, 0, 0);
                         _lastTbAlpha = 0;
                     }
                     taskbarAction = suppressTaskbarForFullscreen ? "curtain-suppressed-fullscreen" : "curtain";
@@ -2491,9 +3519,16 @@ namespace WinExposeOverlay
 
             private void ClearHoverState()
             {
+                bool changed = (_hoverIndex != -1 || _hoverClose);
                 _hoverIndex = -1;
                 SetHoverWindow(IntPtr.Zero);
                 _hoverClose = false;
+                // Only force a full chrome re-raster when the visible hover state actually
+                // changed. A no-op clear must not dirty the 49.3 MB chrome bitmap.
+                if (changed)
+                {
+                    _chromeContentDirty = true;
+                }
             }
 
             private bool IsClosingWithPick()
@@ -2571,7 +3606,13 @@ namespace WinExposeOverlay
                 if (promoted)
                 {
                     ClearHoverState();
-                    QueueChromeRedraw(false);
+                    // When promoting for close, the closing fast path in RenderChromeIfNeeded
+                    // fades the cached chrome bitmap with zero re-raster, so a redraw here would
+                    // only risk a redundant 49.3 MB raster. Queue a redraw only when not closing.
+                    if (!IsClosingWithPick())
+                    {
+                        QueueChromeRedraw(false);
+                    }
                     if (failLogs != null)
                     {
                         for (int i = 0; i < failLogs.Count; i++)
@@ -2744,9 +3785,22 @@ namespace WinExposeOverlay
                 }
             }
 
+            public void RecordCloseResamplerSeq(long seq)
+            {
+                if (seq < 0) return;
+                lock (_driveLock)
+                {
+                    if (Interlocked.Read(ref _closeResamplerSeq) < 0)
+                    {
+                        Interlocked.Exchange(ref _closeResamplerSeq, seq);
+                    }
+                }
+            }
+
             public void Settle(bool open, double releaseVelocity, bool useReleaseVelocity)
             {
                 if (_closing) return;
+                long closeSeqToSeal = -1;
                 lock (_driveLock)
                 {
                     long seq = Interlocked.Read(ref _owner._driveSeq);
@@ -2754,6 +3808,20 @@ namespace WinExposeOverlay
                     _lastAnimDriveSeq = seq;
                     _driven = false;
                     _goal = open ? 1.0 : 0.0;
+                    if (open)
+                    {
+                        Interlocked.Exchange(ref _closeResamplerSeq, -1);
+                    }
+                    else
+                    {
+                        long existingCloseSeq = Interlocked.Read(ref _closeResamplerSeq);
+                        if (existingCloseSeq < 0)
+                        {
+                            existingCloseSeq = _owner._resampler.CurrentSeq;
+                            Interlocked.Exchange(ref _closeResamplerSeq, existingCloseSeq);
+                        }
+                        closeSeqToSeal = existingCloseSeq;
+                    }
                     if (useReleaseVelocity)
                     {
                         if (double.IsNaN(releaseVelocity) || double.IsInfinity(releaseVelocity))
@@ -2798,12 +3866,21 @@ namespace WinExposeOverlay
                     _settleSeq++;
                     WakeAnimLocked();
                 }
+                if (closeSeqToSeal >= 0)
+                {
+                    _owner._resampler.AdvanceMinValidTo(closeSeqToSeal);
+                }
                 if (open)
                 {
                     Interlocked.Exchange(ref _closingDragEvalFlag, 0);
                     if (_hasPickedWindow)
                     {
                         RestoreOriginalZOrderFromCancel();
+                    }
+                    if (_hoverIndex != _lastRenderedHover || _hoverClose != _lastRenderedHoverClose)
+                    {
+                        _chromeContentDirty = true;
+                        QueueChromeRedraw(false);
                     }
                 }
                 else
@@ -3168,6 +4245,7 @@ namespace WinExposeOverlay
                 }
 
                 layoutSw.Stop();
+                _layoutMs = layoutSw.Elapsed.TotalMilliseconds;
 
                 StringBuilder sb = new StringBuilder();
                 sb.Append(string.Format(
@@ -3432,6 +4510,37 @@ namespace WinExposeOverlay
                 int deadCheckCounter = 0;
                 bool hoverRefreshedForCurrentOpen = false;
 
+                // VBlank prediction + telemetry state (anim thread only; no locks needed).
+                DriveResampler resampler = _owner.Resampler;
+                long baselineInSamples = resampler.Count;
+                int tiStructSize = Marshal.SizeOf(typeof(ExposeNative.DWM_TIMING_INFO));
+                bool haveDwmBaseline = false;
+                ulong lastDwmMissed = 0;
+                ulong lastDwmDropped = 0;
+                long lastFlushTicks = watch.ElapsedTicks;
+                // delayTicks: output latency to subtract from the predicted VBlank so the
+                // resampled position matches what the user sees. maxExtrapTicks: never
+                // extrapolate the drive further than ~2 refresh periods into the future.
+                long delayTicks = (long)(Stopwatch.Frequency * 0.004);
+                long maxExtrapTicks = (long)(Stopwatch.Frequency * Math.Min(0.040, _displayDt * 2.0));
+
+                // macOS-grade pacing: request MMCSS "Games" scheduling and 1 ms timer
+                // resolution for the duration of this animation thread only. Both are
+                // best-effort; a finally block always reverts them with zero leaks.
+                IntPtr mmcssHandle = IntPtr.Zero;
+                bool timerPeriodSet = false;
+                try
+                {
+                    uint mmcssTaskIdx = 0;
+                    try { mmcssHandle = ExposeNative.AvSetMmThreadCharacteristicsW("Games", ref mmcssTaskIdx); }
+                    catch { mmcssHandle = IntPtr.Zero; }
+                }
+                catch
+                {
+                }
+                try { if (ExposeNative.timeBeginPeriod(1) == 0) timerPeriodSet = true; }
+                catch { timerPeriodSet = false; }
+
                 try
                 {
                     while (!_stopAnim && !_closing)
@@ -3440,6 +4549,7 @@ namespace WinExposeOverlay
                         bool isDriven = false;
                         double driveTarget = 0.0;
                         double settleGoal = 0.0;
+                        double localVel = 0.0;
                         int frameSettleSeq = 0;
                         long frameDriveSeq = 0;
                         lock (_driveLock)
@@ -3469,6 +4579,7 @@ namespace WinExposeOverlay
                                     _lastAnimDriveSeq = latestSeq;
                                     _target = BitConverter.Int64BitsToDouble(Interlocked.Read(ref _owner._pendingDriveBits));
                                     _driven = true;
+                                    Interlocked.Exchange(ref _closeResamplerSeq, -1);
                                 }
                                 frameDriveSeq = latestSeq;
                                 frameSettleSeq = _settleSeq;
@@ -3476,6 +4587,7 @@ namespace WinExposeOverlay
                                 isDriven = _driven;
                                 driveTarget = _target;
                                 settleGoal = _goal;
+                                localVel = _velocity;
                             }
                         }
 
@@ -3485,6 +4597,8 @@ namespace WinExposeOverlay
                             try { _animWake.Wait(120); }
                             catch (ObjectDisposedException) { break; }
                             lastTicks = watch.ElapsedTicks;
+                            lastFlushTicks = lastTicks;
+                            haveDwmBaseline = false;
                             continue;
                         }
 
@@ -3531,62 +4645,153 @@ namespace WinExposeOverlay
                         if (isDriven)
                         {
                             double diff = driveTarget - _prog;
-                            if (Math.Abs(diff) < 0.0008)
+                            if (slewClamp)
                             {
-                                _prog = driveTarget;
-                                _velocity *= 0.5;
-                                if (Math.Abs(_velocity) < 0.02) _velocity = 0.0;
-                                reachedRest = true;
-                            }
-                            else if (slewClamp)
-                            {
-                                // Smooth responsive tracking with slew cap to prevent
-                                // first-frame jumps after overlay registration latency.
-                                double alpha = 1.0 - Math.Exp(-rawDt * 45.0);
-                                double step = diff * alpha;
-                                if (step > maxProgStep) step = maxProgStep;
-                                else if (step < -maxProgStep) step = -maxProgStep;
-                                _velocity = _velocity * 0.55 + (step / rawDt) * 0.45;
-                                _prog += step;
+                                if (Math.Abs(diff) < 0.0008)
+                                {
+                                    _prog = driveTarget;
+                                    lock (_driveLock)
+                                    {
+                                        if (_settleSeq == frameSettleSeq)
+                                        {
+                                            _velocity *= 0.5;
+                                            if (Math.Abs(_velocity) < 0.02) _velocity = 0.0;
+                                        }
+                                    }
+                                    reachedRest = true;
+                                }
+                                else
+                                {
+                                    // Smooth responsive tracking with slew cap to prevent
+                                    // first-frame jumps after overlay registration latency.
+                                    double alpha = 1.0 - Math.Exp(-rawDt * 45.0);
+                                    double step = diff * alpha;
+                                    if (step > maxProgStep) step = maxProgStep;
+                                    else if (step < -maxProgStep) step = -maxProgStep;
+                                    lock (_driveLock)
+                                    {
+                                        if (_settleSeq == frameSettleSeq)
+                                        {
+                                            _velocity = _velocity * 0.55 + (step / rawDt) * 0.45;
+                                        }
+                                    }
+                                    _prog += step;
+                                }
                             }
                             else
                             {
-                                // Tight 1:1 tracking with tiny exponential smoothing to remove raw jitter.
-                                double alpha = 1.0 - Math.Exp(-rawDt * 140.0);
-                                double step = diff * alpha;
-                                _velocity = _velocity * 0.55 + (step / rawDt) * 0.45;
-                                _prog += step;
+                                // Live 1:1 drag (trackpad/mouse). Resample the drive position
+                                // at the predicted next VBlank using Stopwatch.GetTimestamp()
+                                // (same boot-time QPC epoch as DriveResampler.Push), so the
+                                // overlay tracks the finger with zero EMA lag and no beat judder.
+                                long nowQpc = Stopwatch.GetTimestamp();
+                                long predictedVBlank = nowQpc + (long)(_displayDt * freq) - delayTicks;
+                                double sampledProg;
+                                double dProgPerTick;
+                                bool haveSample = resampler.Sample(predictedVBlank, maxExtrapTicks, out sampledProg, out dProgPerTick);
+                                long newestTicks = resampler.LastTicks;
+                                bool inputIdle = (newestTicks == long.MinValue) || ((nowQpc - newestTicks) > maxExtrapTicks);
+                                if (haveSample)
+                                {
+                                    // Clamp the resampled position to the valid range so an
+                                    // over-eager extrapolation never overshoots.
+                                    if (sampledProg < 0.0) sampledProg = 0.0;
+                                    if (sampledProg > 2.5) sampledProg = 2.5;
+                                    _prog = sampledProg;
+                                    // Velocity (progress/sec) from the resampler derivative,
+                                    // clamped and guarded against concurrent Settle().
+                                    double sampledVel = dProgPerTick * freq;
+                                    double velCap = MaxAbsReleaseVelocity * 2.0;
+                                    if (sampledVel > velCap) sampledVel = velCap;
+                                    else if (sampledVel < -velCap) sampledVel = -velCap;
+                                    lock (_driveLock)
+                                    {
+                                        if (_settleSeq == frameSettleSeq)
+                                        {
+                                            _velocity = sampledVel;
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    // No samples yet: fall back to tight exponential tracking.
+                                    double alpha = 1.0 - Math.Exp(-rawDt * 140.0);
+                                    double step = diff * alpha;
+                                    lock (_driveLock)
+                                    {
+                                        if (_settleSeq == frameSettleSeq)
+                                        {
+                                            _velocity = _velocity * 0.55 + (step / rawDt) * 0.45;
+                                        }
+                                    }
+                                    _prog += step;
+                                }
+
+                                if (inputIdle && Math.Abs(driveTarget - _prog) < 0.0008)
+                                {
+                                    _prog = driveTarget;
+                                    lock (_driveLock)
+                                    {
+                                        if (_settleSeq == frameSettleSeq)
+                                        {
+                                            _velocity *= 0.5;
+                                            if (Math.Abs(_velocity) < 0.02) _velocity = 0.0;
+                                        }
+                                    }
+                                    reachedRest = true;
+                                }
                             }
                         }
                         else if (slewClamp)
                         {
                             double prevProg = _prog;
-                            Spring1D spring = new Spring1D(_prog, _velocity);
+                            Spring1D spring = new Spring1D(_prog, localVel);
                             spring.Step(settleGoal, SpringOmega, SpringZeta, rawDt);
                             double sStep = spring.Value - prevProg;
                             if (sStep > maxProgStep)
                             {
                                 _prog = prevProg + maxProgStep;
-                                _velocity = maxProgStep / rawDt;
+                                localVel = maxProgStep / rawDt;
                             }
                             else if (sStep < -maxProgStep)
                             {
                                 _prog = prevProg - maxProgStep;
-                                _velocity = -maxProgStep / rawDt;
+                                localVel = -maxProgStep / rawDt;
                             }
                             else
                             {
-                                _velocity = spring.Velocity;
+                                localVel = spring.Velocity;
                                 _prog = spring.Value;
                             }
                             if (_prog < 0.0) _prog = 0.0;
                             if (_prog > 1.15) _prog = 1.15;
 
-                            if (Math.Abs(_prog - settleGoal) < 0.001 && Math.Abs(_velocity) < 0.01)
+                            bool settled;
+                            if (settleGoal <= 0.0)
+                            {
+                                double remPx = Math.Abs(_prog) * _maxTravelPx;
+                                double velPx = Math.Abs(localVel) * _maxTravelPx;
+                                double closeSubPx = Math.Max(0.75, 0.75 * _dpi);
+                                double closeMaxVelPx = 120.0 * Math.Max(1.0, _dpi);
+                                settled = _prog <= 0.0 || (remPx <= closeSubPx && velPx <= closeMaxVelPx);
+                            }
+                            else
+                            {
+                                settled = Math.Abs(_prog - settleGoal) < 0.001 && Math.Abs(localVel) < 0.01;
+                            }
+                            if (settled)
                             {
                                 _prog = settleGoal;
-                                _velocity = 0.0;
+                                localVel = 0.0;
                                 reachedRest = true;
+                            }
+
+                            lock (_driveLock)
+                            {
+                                if (_settleSeq == frameSettleSeq)
+                                {
+                                    _velocity = localVel;
+                                }
                             }
 
                             if (settleGoal >= 0.99 && _prog >= 0.95)
@@ -3601,18 +4806,39 @@ namespace WinExposeOverlay
                         }
                         else
                         {
-                            Spring1D spring = new Spring1D(_prog, _velocity);
+                            Spring1D spring = new Spring1D(_prog, localVel);
                             spring.Step(settleGoal, SpringOmega, SpringZeta, rawDt);
-                            _velocity = spring.Velocity;
+                            localVel = spring.Velocity;
                             _prog = spring.Value;
                             if (_prog < 0.0) _prog = 0.0;
                             if (_prog > 1.15) _prog = 1.15;
 
-                            if (spring.IsSettled(settleGoal))
+                            bool settled;
+                            if (settleGoal <= 0.0)
+                            {
+                                double remPx = Math.Abs(_prog) * _maxTravelPx;
+                                double velPx = Math.Abs(localVel) * _maxTravelPx;
+                                double closeSubPx = Math.Max(0.75, 0.75 * _dpi);
+                                double closeMaxVelPx = 120.0 * Math.Max(1.0, _dpi);
+                                settled = _prog <= 0.0 || (remPx <= closeSubPx && velPx <= closeMaxVelPx);
+                            }
+                            else
+                            {
+                                settled = spring.IsSettled(settleGoal);
+                            }
+                            if (settled)
                             {
                                 _prog = settleGoal;
-                                _velocity = 0.0;
+                                localVel = 0.0;
                                 reachedRest = true;
+                            }
+
+                            lock (_driveLock)
+                            {
+                                if (_settleSeq == frameSettleSeq)
+                                {
+                                    _velocity = localVel;
+                                }
                             }
 
                             if (settleGoal >= 0.99 && _prog >= 0.95)
@@ -3634,27 +4860,49 @@ namespace WinExposeOverlay
                             PruneDeadWindowsAsyncIfNeeded();
                         }
 
+                        long tRenderStart = watch.ElapsedTicks;
                         ApplyDwmFrame(_prog);
+                        long tRenderEnd = watch.ElapsedTicks;
+                        if (_perfRenderCount < PerfCap)
+                        {
+                            _perfRenderMs[_perfRenderCount++] = (tRenderEnd - tRenderStart) * (1000.0 / freq);
+                        }
+                        _perfFrameCount++;
 
-                        if (Math.Abs(_prog - _lastRenderedProg) > 0.004 || reachedRest)
+                        byte chromeOp = ComputeChromeOpacity(_prog);
+                        ExposeChromeForm cf = _chromeForm;
+                        if (cf != null && _chromeBitmapReady && !_chromeContentDirty)
+                        {
+                            // Zero-raster fade on the anim thread, right before DwmFlush, so
+                            // the chrome alpha steps in lockstep with the thumbnail frame.
+                            cf.SetOpacityFast(chromeOp);
+                        }
+                        else if (chromeOp > 0 || reachedRest)
                         {
                             QueueChromeRedraw(false);
                         }
 
-                        if (!isDriven && settleGoal <= 0.0 && _prog <= 0.001)
+                        if (!isDriven && settleGoal <= 0.0)
                         {
-                            bool stillClosing;
-                            lock (_driveLock)
+                            double closeRemPx = Math.Abs(_prog) * _maxTravelPx;
+                            double closeVelPx = Math.Abs(localVel) * _maxTravelPx;
+                            double closeSubPx = Math.Max(0.75, 0.75 * _dpi);
+                            double closeMaxVelPx = 120.0 * Math.Max(1.0, _dpi);
+                            if (_prog <= 0.0 || (closeRemPx <= closeSubPx && closeVelPx <= closeMaxVelPx))
                             {
-                                stillClosing = (_settleSeq == frameSettleSeq && Interlocked.Read(ref _owner._driveSeq) == frameDriveSeq);
-                            }
-                            if (stillClosing)
-                            {
-                                _prog = 0.0;
-                                _velocity = 0.0;
-                                ApplyDwmFrame(0.0);
-                                _owner.PostToUi(FinishClose);
-                                return;
+                                bool stillClosing;
+                                lock (_driveLock)
+                                {
+                                    stillClosing = (_settleSeq == frameSettleSeq && Interlocked.Read(ref _owner._driveSeq) == frameDriveSeq);
+                                }
+                                if (stillClosing)
+                                {
+                                    _prog = 0.0;
+                                    _velocity = 0.0;
+                                    ApplyDwmFrame(0.0);
+                                    _owner.PostToUi(FinishClose);
+                                    return;
+                                }
                             }
                         }
 
@@ -3674,12 +4922,96 @@ namespace WinExposeOverlay
                         {
                             Thread.Sleep(4);
                         }
+
+                        // Phase 0 telemetry: record the DwmFlush-to-DwmFlush interval and the
+                        // DWM composition missed/dropped deltas. cFramesMissed/cFramesDropped
+                        // are only valid after a second DwmGetCompositionTimingInfo call.
+                        long tFlush = watch.ElapsedTicks;
+                        if (_perfFlushCount < PerfCap)
+                        {
+                            _perfFlushMs[_perfFlushCount++] = (tFlush - lastFlushTicks) * (1000.0 / freq);
+                        }
+                        lastFlushTicks = tFlush;
+
+                        ExposeNative.DWM_TIMING_INFO ti = new ExposeNative.DWM_TIMING_INFO();
+                        ti.cbSize = tiStructSize;
+                        if (ExposeNative.DwmGetCompositionTimingInfo(IntPtr.Zero, ref ti) == 0)
+                        {
+                            if (haveDwmBaseline)
+                            {
+                                if (ti.cFramesMissed >= lastDwmMissed)
+                                {
+                                    _perfDwmMissed += (ti.cFramesMissed - lastDwmMissed);
+                                }
+                                if (ti.cFramesDropped >= lastDwmDropped)
+                                {
+                                    _perfDwmDropped += (ti.cFramesDropped - lastDwmDropped);
+                                }
+                            }
+                            lastDwmMissed = ti.cFramesMissed;
+                            lastDwmDropped = ti.cFramesDropped;
+                            haveDwmBaseline = true;
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
                     _owner.Log("ExposeOverlay: anim thread error: " + ex.Message);
                 }
+                finally
+                {
+                    if (timerPeriodSet)
+                    {
+                        try { ExposeNative.timeEndPeriod(1); } catch { }
+                    }
+                    if (mmcssHandle != IntPtr.Zero)
+                    {
+                        try { ExposeNative.AvRevertMmThreadCharacteristics(mmcssHandle); } catch { }
+                    }
+                    long consumed = resampler.Count - baselineInSamples;
+                    _perfInSamples = consumed < 0 ? 0 : consumed;
+                    LogPerfSummary();
+                }
+            }
+
+            // Phase 0: emit one compact per-session performance line. Idempotent: logs at most
+            // once per session (AnimLoop may return from more than one code path).
+            private void LogPerfSummary()
+            {
+                if (_perfLogged) return;
+                _perfLogged = true;
+
+                double rP50, rP95, rMax;
+                ComputePercentiles(_perfRenderMs, _perfRenderCount, out rP50, out rP95, out rMax);
+                double fP50, fP95, fMax;
+                ComputePercentiles(_perfFlushMs, _perfFlushCount, out fP50, out fP95, out fMax);
+
+                _owner.Log(string.Format(
+                    "ExposeOverlay: perf frames={0} renderMs(p50={1:F2}/p95={2:F2}/max={3:F2}) flushMs(p50={4:F2}/p95={5:F2}/max={6:F2}) inSamples={7} dwmMissed={8} dwmDropped={9}",
+                    _perfFrameCount,
+                    rP50, rP95, rMax,
+                    fP50, fP95, fMax,
+                    _perfInSamples,
+                    _perfDwmMissed,
+                    _perfDwmDropped));
+            }
+
+            // Sorts a copy of the first count samples and returns the p50 / p95 / max in ms.
+            // Returns zeros when count is 0. Allocates one scratch array per close (cold path).
+            private static void ComputePercentiles(double[] samples, int count, out double p50, out double p95, out double max)
+            {
+                p50 = 0.0;
+                p95 = 0.0;
+                max = 0.0;
+                if (count <= 0) return;
+                double[] sorted = new double[count];
+                Array.Copy(samples, sorted, count);
+                Array.Sort(sorted);
+                p50 = sorted[(int)(count * 0.50)];
+                int i95 = (int)(count * 0.95);
+                if (i95 >= count) i95 = count - 1;
+                p95 = sorted[i95];
+                max = sorted[count - 1];
             }
 
             private void PruneDeadWindowsAsyncIfNeeded()
@@ -3809,12 +5141,16 @@ namespace WinExposeOverlay
                 // _itemsLock so ComputeLayout() reflows on the UI thread can never cause
                 // torn 16-byte RectangleF reads on the animation thread.
                 byte bgAlpha = (byte)Math.Round(255.0 * (1.0 - SmoothStep(0.0, 0.50, p01)));
-                DwmFrameSnap[] snap;
                 int snapCount = 0;
                 lock (_itemsLock)
                 {
-                    snap = new DwmFrameSnap[_items.Count];
-                    for (int i = 0; i < _items.Count; i++)
+                    int n = _items.Count;
+                    if (_snapBuf == null || _snapBuf.Length < n)
+                    {
+                        _snapBuf = new DwmFrameSnap[n];
+                    }
+                    DwmFrameSnap[] snap = _snapBuf;
+                    for (int i = 0; i < n; i++)
                     {
                         ExposeItem it = _items[i];
                         if (it.Thumb == IntPtr.Zero || it.Dead) continue;
@@ -3828,9 +5164,10 @@ namespace WinExposeOverlay
                     }
                 }
 
+                DwmFrameSnap[] snapOut = _snapBuf;
                 for (int i = 0; i < snapCount; i++)
                 {
-                    DwmFrameSnap it = snap[i];
+                    DwmFrameSnap it = snapOut[i];
                     RectangleF rf = it.IsBackgroundOnly ? it.From : InterpolateRect(it.From, it.To, vp);
                     byte itemAlpha = it.IsBackgroundOnly ? bgAlpha : (byte)255;
                     int l = (int)Math.Round(rf.Left);
@@ -3857,24 +5194,84 @@ namespace WinExposeOverlay
                 // 3a) Feature A: slide the blurred taskbar curtain off its docked edge at
                 //     FULL opacity (preferred path). This keeps the real Acrylic blur and
                 //     moves the strip out of screen instead of fading it from thin air.
-                if (_hasTbCurtain && _tbCurtainHwnd != IntPtr.Zero)
+                if (_hasTbCurtain && _tbCurtainForm != null && !_tbCurtainForm.IsDisposed)
                 {
                     double tbSlide = SmoothStep(0.0, 0.85, p01);
                     int dx = (int)Math.Round(_tbSlideAxisX * _tbCurtainW * tbSlide);
                     int dy = (int)Math.Round(_tbSlideAxisY * _tbCurtainH * tbSlide);
-                    byte tbAlpha = (_tbCurtainSuppressed || tbSlide >= 1.0) ? (byte)0 : (byte)255;
-                    if (!_tbCurtainSuppressed && (dx != _lastTbOffX || dy != _lastTbOffY))
+
+                    // Zero-byte move path (single monitor / no adjacent monitor beyond the
+                    // docked edge): slide the full-height strip purely by screen position with
+                    // hdcSrc == NULL, uploading 0 bytes per frame. Falls through to the clipped
+                    // path if the move cannot be applied (e.g. full strip not presented yet).
+                    if (_tbCurtainForm.CanZeroByteMove && !_tbCurtainSuppressed && tbSlide < 1.0)
                     {
-                        ExposeNative.SetWindowPos(_tbCurtainHwnd, IntPtr.Zero,
-                            _tbCurtainX + dx, _tbCurtainY + dy, 0, 0,
-                            ExposeNative.SWP_NOSIZE | ExposeNative.SWP_NOZORDER | ExposeNative.SWP_NOACTIVATE | ExposeNative.SWP_ASYNCWINDOWPOS);
-                        _lastTbOffX = dx;
-                        _lastTbOffY = dy;
+                        int moveX = _tbCurtainX + dx;
+                        int moveY = _tbCurtainY + dy;
+                        if (!_tbCurtainForm.MoveOnly(moveX, moveY))
+                        {
+                            _tbCurtainForm.UpdateSlide(moveX, moveY, _tbCurtainW, _tbCurtainH, 0, 0, 255);
+                        }
+                        _lastTbAlpha = 255;
+                        return;
                     }
-                    if (tbAlpha != _lastTbAlpha)
+                    else if (_tbCurtainForm.CanZeroByteMove && (_tbCurtainSuppressed || tbSlide >= 1.0))
                     {
-                        ExposeNative.SetLayeredWindowAttributes(_tbCurtainHwnd, 0, tbAlpha, ExposeNative.LWA_ALPHA);
-                        _lastTbAlpha = tbAlpha;
+                        _tbCurtainForm.UpdateSlide(_tbCurtainX, _tbCurtainY, 1, 1, 0, 0, 0);
+                        _lastTbAlpha = 0;
+                        return;
+                    }
+
+                    // Atomic clipped slide via UpdateLayeredWindow: shrink the visible rect at
+                    // the docked edge and offset the DIB source so the strip appears to slide
+                    // off-screen without ever extending past the monitor (no multi-monitor
+                    // bleed, no async-move desync, no WM_PAINT storms).
+                    int screenX = _tbCurtainX;
+                    int screenY = _tbCurtainY;
+                    int visW = _tbCurtainW;
+                    int visH = _tbCurtainH;
+                    int srcOffX = 0;
+                    int srcOffY = 0;
+                    if (_tbSlideAxisY > 0 && dy >= 0)
+                    {
+                        // Bottom-docked: strip slides down, top edge stays pinned.
+                        visH = _tbCurtainH - dy;
+                        screenY = _tbCurtainY + dy;
+                        srcOffY = 0;
+                    }
+                    else if (_tbSlideAxisY < 0 && dy <= 0)
+                    {
+                        // Top-docked: strip slides up, bottom edge stays pinned.
+                        int shift = -dy;
+                        visH = _tbCurtainH - shift;
+                        screenY = _tbCurtainY;
+                        srcOffY = shift;
+                    }
+                    else if (_tbSlideAxisX > 0 && dx >= 0)
+                    {
+                        // Right-docked: strip slides right, left edge stays pinned.
+                        visW = _tbCurtainW - dx;
+                        screenX = _tbCurtainX + dx;
+                        srcOffX = 0;
+                    }
+                    else if (_tbSlideAxisX < 0 && dx <= 0)
+                    {
+                        // Left-docked: strip slides left, right edge stays pinned.
+                        int shift = -dx;
+                        visW = _tbCurtainW - shift;
+                        screenX = _tbCurtainX;
+                        srcOffX = shift;
+                    }
+
+                    if (_tbCurtainSuppressed || tbSlide >= 1.0 || visW <= 0 || visH <= 0)
+                    {
+                        _tbCurtainForm.UpdateSlide(_tbCurtainX, _tbCurtainY, 1, 1, 0, 0, 0);
+                        _lastTbAlpha = 0;
+                    }
+                    else
+                    {
+                        _tbCurtainForm.UpdateSlide(screenX, screenY, visW, visH, srcOffX, srcOffY, 255);
+                        _lastTbAlpha = 255;
                     }
                 }
 
@@ -3948,10 +5345,24 @@ namespace WinExposeOverlay
             private void QueueChromeRedraw(bool force)
             {
                 if (_closing || _chromeForm == null || !_chromeForm.IsHandleCreated) return;
-                _owner.PostToUi(delegate
+                if (force) Interlocked.Exchange(ref _chromeRedrawForce, 1);
+                // Coalesce: skip the post if one is already queued. The queued delegate
+                // will observe the latest _prog / _hover / _chromeRedrawForce state.
+                // Releasing _chromeRedrawQueued first, then consuming _chromeRedrawForce,
+                // guarantees a concurrent QueueChromeRedraw(true) can never lose force = true.
+                if (Interlocked.CompareExchange(ref _chromeRedrawQueued, 1, 0) != 0) return;
+                bool posted = _owner.PostToUi(delegate
                 {
-                    RenderChromeIfNeeded(force);
+                    Interlocked.Exchange(ref _chromeRedrawQueued, 0);
+                    bool f = (Interlocked.Exchange(ref _chromeRedrawForce, 0) != 0);
+                    RenderChromeIfNeeded(f);
                 });
+                if (!posted)
+                {
+                    // Delegate was dropped (no invoker / disposed / BeginInvoke threw):
+                    // never let the coalesce guard stick at 1.
+                    Interlocked.Exchange(ref _chromeRedrawQueued, 0);
+                }
             }
 
             private void RenderChromeIfNeeded(bool force)
@@ -3962,29 +5373,81 @@ namespace WinExposeOverlay
                 int hoverIdx = _hoverIndex;
                 bool hoverClose = _hoverClose;
                 int count = ActiveItemCount;
-                bool changed = force
-                    || Math.Abs(p - _lastRenderedProg) > 0.004
-                    || hoverIdx != _lastRenderedHover
+
+                byte currentOpacity = ComputeChromeOpacity(p);
+
+                // Closing fast path: once the overlay is driving shut (!_driven && _goal <= 0)
+                // and a chrome bitmap already exists, never re-raster the full-surface chrome
+                // DIB on the way out. Fade the cached bitmap to zero with a zero-raster opacity
+                // step and mark the content clean so no redraw re-rasters behind the fade.
+                if (!force && _chromeBitmapReady && !_driven && _goal <= 0.0)
+                {
+                    _chromeForm.SetOpacityFast(currentOpacity);
+                    _chromeContentDirty = false;
+                    return;
+                }
+
+                // Fast path: the chrome bitmap is already rasterized at its resting
+                // positions and no content (hover / close hover / icons / count) changed,
+                // so a progress change is purely an opacity fade. Re-present the cached
+                // bitmap at the new constant alpha with zero GDI+ clear/draw.
+                if (!force && _chromeBitmapReady && !_chromeContentDirty)
+                {
+                    _chromeForm.SetOpacityFast(currentOpacity);
+                    return;
+                }
+
+                bool contentChanged = hoverIdx != _lastRenderedHover
                     || hoverClose != _lastRenderedHoverClose
                     || _iconsLoaded != _lastRenderedIcons
                     || count != _lastRenderedCount;
+                if (!force && _chromeBitmapReady && !contentChanged)
+                {
+                    // Nothing that affects the rasterized bitmap changed; only opacity.
+                    // Clear the dirty flag so a stale _chromeContentDirty = true (set by a
+                    // hover reset that did not actually change content) cannot keep forcing
+                    // 49.3 MB re-rasters when the bitmap is already correct.
+                    _chromeForm.SetOpacityFast(currentOpacity);
+                    _chromeContentDirty = false;
+                    return;
+                }
 
-                if (!changed) return;
+                // Dirty-rect hover fast path: when ONLY the hover index / close-button hover
+                // changed (icons + count unchanged, bitmap already rasterized), redraw just the
+                // union of the previously-hovered and newly-hovered card chrome and upload only
+                // that band via UpdateLayeredWindowIndirect prcDirty (~2 MB) instead of the
+                // full 49.3 MB surface. Full re-raster is kept for initial draw / icon load /
+                // window removal / count change.
+                bool hoverOnlyChange = !force
+                    && _chromeBitmapReady
+                    && _iconsLoaded == _lastRenderedIcons
+                    && count == _lastRenderedCount
+                    && (hoverIdx != _lastRenderedHover || hoverClose != _lastRenderedHoverClose);
+                if (hoverOnlyChange
+                    && RenderHoverDirty(hoverIdx, _lastRenderedHover, hoverClose, count, p))
+                {
+                    _lastRenderedHover = hoverIdx;
+                    _lastRenderedHoverClose = hoverClose;
+                    _lastRenderedIcons = _iconsLoaded;
+                    _lastRenderedCount = count;
+                    _chromeContentDirty = false;
+                    return;
+                }
 
-                _lastRenderedProg = p;
                 _lastRenderedHover = hoverIdx;
                 _lastRenderedHoverClose = hoverClose;
                 _lastRenderedIcons = _iconsLoaded;
                 _lastRenderedCount = count;
 
-                double vp = VisualProgress(p);
-                double p01 = p < 0.0 ? 0.0 : (p > 1.0 ? 1.0 : p);
+                // Full re-raster: draw every chrome element at its final resting ToRect
+                // with full per-element alpha. The whole-surface constant alpha
+                // (currentOpacity) performs the fade, so the bitmap itself is opacity-neutral.
+                const double headerAlpha = 1.0;
+                const double labelsAlpha = 1.0;
+                const double ringAlpha = 1.0;
 
-                // Fade chrome in cleanly between progress 0.25 and 0.90.
-                double headerAlpha = SmoothStep(0.20, 0.85, p01);
-                double labelsAlpha = SmoothStep(0.40, 0.92, p01);
-                double ringAlpha = SmoothStep(0.60, 0.98, p01);
-
+                try
+                {
                 using (Graphics g = _chromeForm.BeginFrame())
                 {
                     if (g == null) return;
@@ -3992,55 +5455,205 @@ namespace WinExposeOverlay
                     g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
                     g.InterpolationMode = InterpolationMode.HighQualityBicubic;
 
-                    if (headerAlpha > 0.01)
+                    DrawHeaderPill(g, headerAlpha, count);
+
+                    ExposeItem[] snap;
+                    lock (_itemsLock)
                     {
-                        DrawHeaderPill(g, headerAlpha, count);
+                        snap = _items.ToArray();
                     }
 
-                    if (labelsAlpha > 0.01 || ringAlpha > 0.01)
+                    bool allowHover = !_driven && _goal >= 0.99 && p >= 0.95;
+
+                    for (int i = 0; i < snap.Length; i++)
                     {
-                        ExposeItem[] snap;
-                        lock (_itemsLock)
+                        ExposeItem it = snap[i];
+                        if (it.Dead || it.IsBackgroundOnly) continue;
+                        bool hovered = allowHover && (i == hoverIdx);
+                        RectangleF cardRect = it.To;
+
+                        // Subtle resting outline for separation on bright/dark wallpapers.
+                        if (!hovered)
                         {
-                            snap = _items.ToArray();
+                            DrawCardOutline(g, cardRect, ringAlpha);
                         }
 
-                        bool allowHover = !_driven && _goal >= 0.99 && p >= 0.95;
+                        DrawTitlePill(g, it, cardRect, labelsAlpha, hovered);
+                    }
 
+                    // Draw hovered Apple-blue glow ring & close x button on top of all other chrome.
+                    if (allowHover && hoverIdx >= 0 && hoverIdx < snap.Length)
+                    {
+                        ExposeItem hItem = snap[hoverIdx];
+                        if (!hItem.Dead && !hItem.IsBackgroundOnly)
+                        {
+                            RectangleF hRect = hItem.To;
+                            DrawHoverGlowRing(g, hRect, ringAlpha);
+                            DrawCloseButton(g, hRect, ringAlpha, hoverClose);
+                        }
+                    }
+                }
+
+                // Recompute the fade alpha after the (potentially slow) raster pass so the
+                // presented frame reflects the latest progress, not a stale pre-draw value.
+                byte finalOpacity = ComputeChromeOpacity(_prog);
+                bool presented = _chromeForm.PresentFrame(_monitor.Left, _monitor.Top, finalOpacity);
+                _chromeBitmapReady = presented;
+                // Only mark the content clean once it actually reached the screen; a failed
+                // present leaves _chromeContentDirty true so the next redraw retries cleanly.
+                _chromeContentDirty = !presented;
+                }
+                finally
+                {
+                    _chromeForm.EndFrame();
+                }
+            }
+
+            // Returns the padded screen-space bounds (card + title pill + hover glow + close
+            // button) of one card's chrome, clamped to the monitor overlay, for dirty-rect
+            // redraws. The pad covers the glow radius (~28 px * dpi) and the close disc.
+            private Rectangle GetCardChromeBounds(RectangleF cardRect)
+            {
+                float pad = (float)(28.0 * _dpi);
+                float left = cardRect.Left - pad;
+                float top = cardRect.Top - pad;
+                float right = cardRect.Right + pad;
+                // Title pill sits below the card; include its full band plus the hover lift.
+                float bottom = cardRect.Bottom + (float)((12.0 + LabelHeightDip + 10.0) * _dpi) + pad;
+                // Title pill can be wider than the card; widen to the pill hit rect plus AA pad.
+                float pillPad = (float)(2.0 * _dpi);
+                RectangleF pill = GetTitlePillHitRect(cardRect);
+                if ((pill.Left - pillPad) < left) left = pill.Left - pillPad;
+                if ((pill.Right + pillPad) > right) right = pill.Right + pillPad;
+                // Include close button disc inflated by 4 * _dpi.
+                float closePad = (float)(4.0 * _dpi);
+                RectangleF closeRect = GetCloseButtonRect(cardRect);
+                if ((closeRect.Left - closePad) < left) left = closeRect.Left - closePad;
+                if ((closeRect.Top - closePad) < top) top = closeRect.Top - closePad;
+                if ((closeRect.Right + closePad) > right) right = closeRect.Right + closePad;
+                if ((closeRect.Bottom + closePad) > bottom) bottom = closeRect.Bottom + closePad;
+                int il = (int)Math.Floor(left);
+                int it = (int)Math.Floor(top);
+                int ir = (int)Math.Ceiling(right);
+                int ib = (int)Math.Ceiling(bottom);
+                if (il < 0) il = 0;
+                if (it < 0) it = 0;
+                if (ir > _monitor.Width) ir = _monitor.Width;
+                if (ib > (_monitor.Height - 1)) ib = _monitor.Height - 1;
+                if (ir <= il) ir = il + 1;
+                if (ib <= it) ib = it + 1;
+                return new Rectangle(il, it, ir - il, ib - it);
+            }
+
+            // Redraws only the union of the previous and new hovered cards into the cached
+            // chrome bitmap and uploads that band via PresentFrameDirty. Returns false (so the
+            // caller falls back to a full re-raster) when the surface or indices are unusable.
+            private bool RenderHoverDirty(int newHover, int oldHover, bool hoverClose, int count, double p)
+            {
+                ExposeItem[] snap;
+                lock (_itemsLock)
+                {
+                    snap = _items.ToArray();
+                }
+                bool allowHover = !_driven && _goal >= 0.99 && p >= 0.95;
+
+                // Build the dirty union from whichever of the two cards are valid.
+                bool haveRect = false;
+                Rectangle dirty = Rectangle.Empty;
+                int[] idxs = new int[] { oldHover, newHover };
+                for (int k = 0; k < idxs.Length; k++)
+                {
+                    int idx = idxs[k];
+                    if (idx < 0 || idx >= snap.Length) continue;
+                    ExposeItem it = snap[idx];
+                    if (it.Dead || it.IsBackgroundOnly) continue;
+                    Rectangle b = GetCardChromeBounds(it.To);
+                    if (!haveRect)
+                    {
+                        dirty = b;
+                        haveRect = true;
+                    }
+                    else
+                    {
+                        dirty = Rectangle.Union(dirty, b);
+                    }
+                }
+                if (!haveRect)
+                {
+                    return false;
+                }
+
+                const double labelsAlpha = 1.0;
+                const double ringAlpha = 1.0;
+
+                bool presented = false;
+                try
+                {
+                    using (Graphics g = _chromeForm.BeginFrameDirty(dirty))
+                    {
+                        if (g == null) return false;
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+
+                        // Redraw the header pill when the dirty union overlaps the top band.
+                        if (dirty.Top < (int)Math.Ceiling(72.0 * _dpi))
+                        {
+                            DrawHeaderPill(g, 1.0, count);
+                        }
+
+                        // Single pass over every card intersecting the dirty union so
+                        // intervening cards and adjacent borders stay intact and no card
+                        // is double-drawn when oldHover == newHover.
                         for (int i = 0; i < snap.Length; i++)
                         {
                             ExposeItem it = snap[i];
                             if (it.Dead || it.IsBackgroundOnly) continue;
-                            bool hovered = allowHover && (i == hoverIdx);
-                            RectangleF cardRect = InterpolateRect(it, vp);
-
-                            // Subtle resting outline for separation on bright/dark wallpapers.
-                            if (!hovered && ringAlpha > 0.01)
+                            RectangleF cardRect = it.To;
+                            if (!GetCardChromeBounds(cardRect).IntersectsWith(dirty)) continue;
+                            bool hovered = allowHover && (i == newHover);
+                            if (!hovered)
                             {
                                 DrawCardOutline(g, cardRect, ringAlpha);
                             }
-
-                            if (labelsAlpha > 0.01)
-                            {
-                                DrawTitlePill(g, it, cardRect, labelsAlpha, hovered);
-                            }
+                            DrawTitlePill(g, it, cardRect, labelsAlpha, hovered);
                         }
 
-                        // Draw hovered Apple-blue glow ring & close x button on top of all other chrome.
-                        if (allowHover && hoverIdx >= 0 && hoverIdx < snap.Length && ringAlpha > 0.01)
+                        // Draw the glow ring + close button on the newly hovered card last.
+                        if (allowHover && newHover >= 0 && newHover < snap.Length)
                         {
-                            ExposeItem hItem = snap[hoverIdx];
+                            ExposeItem hItem = snap[newHover];
                             if (!hItem.Dead && !hItem.IsBackgroundOnly)
                             {
-                                RectangleF hRect = InterpolateRect(hItem, vp);
+                                RectangleF hRect = hItem.To;
                                 DrawHoverGlowRing(g, hRect, ringAlpha);
                                 DrawCloseButton(g, hRect, ringAlpha, hoverClose);
                             }
                         }
                     }
-                }
 
-                _chromeForm.PresentFrame(_monitor.Left, _monitor.Top, 255);
+                    byte finalOpacity = ComputeChromeOpacity(_prog);
+                    presented = _chromeForm.PresentFrameDirty(_monitor.Left, _monitor.Top, finalOpacity, dirty);
+                }
+                finally
+                {
+                    _chromeForm.EndFrame();
+                }
+                return presented;
+            }
+
+            // Whole-surface chrome opacity for the fade. Chrome stays invisible until the
+            // overlay is ~72% open, then fades to near-full by the resting frame.
+            private static byte ComputeChromeOpacity(double prog)
+            {
+                return (byte)Math.Round(SmoothStep(0.72, 0.98, Clamp01(prog)) * 255.0);
+            }
+
+            private static double Clamp01(double x)
+            {
+                if (x < 0.0) return 0.0;
+                if (x > 1.0) return 1.0;
+                return x;
             }
 
             private void DrawHeaderPill(Graphics g, double alpha, int count)
@@ -4312,6 +5925,8 @@ namespace WinExposeOverlay
                 }
 
                 _iconsLoaded = true;
+                // Async icons finished loading: force a full chrome re-raster.
+                _chromeContentDirty = true;
                 QueueChromeRedraw(true);
             }
 
@@ -4450,6 +6065,8 @@ namespace WinExposeOverlay
                     _hoverIndex = hit;
                     SetHoverWindow(hitHwnd);
                     _hoverClose = closeHit;
+                    // Hover / close-button hover changed: force a full chrome re-raster.
+                    _chromeContentDirty = true;
                     if (_hostForm != null && !_hostForm.IsDisposed)
                     {
                         _hostForm.Cursor = hit >= 0 ? Cursors.Hand : Cursors.Default;
@@ -4549,6 +6166,7 @@ namespace WinExposeOverlay
             {
                 if (_initializing || _closing || _driven || IsClosingWithPick() || _hostForm == null || !_hostForm.IsHandleCreated) return;
                 if (unchecked(Environment.TickCount - _openedTick) < 400) return;
+                long deactivateSeq = _owner._resampler.CurrentSeq;
                 _owner.PostToUi(delegate
                 {
                     if (_initializing || _closing || _driven || IsClosingWithPick()) return;
@@ -4557,12 +6175,20 @@ namespace WinExposeOverlay
                     if (fg == IntPtr.Zero || OwnsHandle(fg)) return;
                     _owner.Log(string.Format("ExposeOverlay: closing on deactivate (fg=0x{0:X})", fg.ToInt64()));
                     _restoreFocus = false;
+                    RecordCloseResamplerSeq(deactivateSeq);
                     FinishClose();
                 });
             }
 
             internal void PaintHostBackground(Graphics g)
             {
+                // When the desktop DWM thumbnail is live it covers the host opaquely
+                // (deskAlpha = 255), so the blurred backdrop is never visible. Skip the
+                // multi-megapixel CPU g.DrawImage upscale entirely in that case.
+                if (_hasDesktopThumb)
+                {
+                    return;
+                }
                 if (_blurredBg != null)
                 {
                     if (_blurredBg.Width == _monitor.Width && _blurredBg.Height == (_monitor.Height - 1))
@@ -4591,8 +6217,15 @@ namespace WinExposeOverlay
                 _stopAnim = true;
                 // P0-4 fix: detach from owner BEFORE CleanupResources() disposes _animWake
                 // so concurrent WH_MOUSE_LL Drive() calls never invoke WakeAnim() on a
-                // disposed ManualResetEventSlim.
-                _owner.OnSessionClosed(this);
+                // disposed ManualResetEventSlim. Pass the close-initiation sequence so
+                // late teardown never wipes pre-open Drive() samples for a newer session.
+                long closeSeq = Interlocked.Read(ref _closeResamplerSeq);
+                if (closeSeq < 0)
+                {
+                    closeSeq = _owner._resampler.CurrentSeq;
+                    Interlocked.Exchange(ref _closeResamplerSeq, closeSeq);
+                }
+                _owner.OnSessionClosed(this, closeSeq);
                 lock (_driveLock)
                 {
                     try { _animWake.Set(); } catch (ObjectDisposedException) { }
@@ -4627,8 +6260,8 @@ namespace WinExposeOverlay
                 {
                     // 1) Present exact p = 0.0 frame at full opacity (255) and flush DWM so
                     //    every window aligns 1:1 with its live desktop position before dissolving.
-                    //    Feature A: at p = 0.0 the blurred curtain sits at alpha 255, matching the
-                    //    real Acrylic taskbar underneath, so it dissolves seamlessly with the host.
+                    //    Feature A: at p = 0.0 the captured taskbar curtain sits at alpha 255,
+                    //    blocking _hostForm's unblurred _desktopThumb wallpaper strip underneath.
                     lock (_dwmLock)
                     {
                         if (_hostHwnd != IntPtr.Zero)
@@ -4670,31 +6303,48 @@ namespace WinExposeOverlay
                         }
                     }
 
-                    // 3) Brief stationary 3-step dissolve at exact p = 0.0 (255 -> 160 -> 64 -> 0)
-                    //    so even subtle DWM drop shadow and acrylic taskbar tint crossfade smoothly
-                    //    with zero spatial shift or moving ghost.
+                    // 3) Refresh-rate-adaptive ~75 ms cosine dissolve at exact p = 0.0 so even
+                    //    subtle DWM drop shadow fades smoothly with zero spatial shift or moving
+                    //    ghost. Keep _tbCurtainForm strictly opaque (alpha 255) throughout so
+                    //    _hostForm's unblurred _desktopThumb wallpaper strip cannot bleed
+                    //    through the taskbar during the dissolve.
                     lock (_dwmLock)
                     {
                         if (_hostHwnd != IntPtr.Zero)
                         {
-                            byte[] dissolveSteps = new byte[] { 160, 64, 0 };
-                            for (int si = 0; si < dissolveSteps.Length; si++)
+                            double dt = (_displayDt > 0.003 && _displayDt < 0.05) ? _displayDt : (1.0 / 60.0);
+                            int steps = Math.Max(4, Math.Min(8, (int)Math.Round(0.075 / dt)));
+                            for (int si = 1; si <= steps; si++)
                             {
+                                byte alpha = (si == steps)
+                                    ? (byte)0
+                                    : (byte)Math.Max(1, Math.Min(254, (int)Math.Round(255.0 * 0.5 * (1.0 + Math.Cos(Math.PI * (double)si / (double)steps)))));
                                 try
                                 {
-                                    _lastHostAlpha = dissolveSteps[si];
-                                    ExposeNative.SetLayeredWindowAttributes(_hostHwnd, 0, dissolveSteps[si], ExposeNative.LWA_ALPHA);
-                                    // Feature A: crossfade the blurred taskbar curtain with the host.
-                                    if (_hasTbCurtain && _tbCurtainHwnd != IntPtr.Zero && !_tbCurtainSuppressed)
-                                    {
-                                        ExposeNative.SetLayeredWindowAttributes(_tbCurtainHwnd, 0, dissolveSteps[si], ExposeNative.LWA_ALPHA);
-                                        _lastTbAlpha = dissolveSteps[si];
-                                    }
+                                    _lastHostAlpha = alpha;
+                                    ExposeNative.SetLayeredWindowAttributes(_hostHwnd, 0, alpha, ExposeNative.LWA_ALPHA);
                                     ExposeNative.DwmFlush();
                                 }
                                 catch
                                 {
                                 }
+                            }
+                        }
+
+                        // Only after _hostHwnd is at alpha 0 and DwmFlush() has completed,
+                        // drop the curtain via UpdateLayeredWindow (alpha 0, never
+                        // SetLayeredWindowAttributes) so _hostForm's wallpaper strip can
+                        // never bleed through the taskbar.
+                        if (_hasTbCurtain && _tbCurtainForm != null && !_tbCurtainForm.IsDisposed && _lastTbAlpha != 0)
+                        {
+                            try
+                            {
+                                _tbCurtainForm.UpdateSlide(_tbCurtainX, _tbCurtainY, 1, 1, 0, 0, 0);
+                                _lastTbAlpha = 0;
+                                ExposeNative.DwmFlush();
+                            }
+                            catch
+                            {
                             }
                         }
                     }
@@ -4709,12 +6359,22 @@ namespace WinExposeOverlay
                             {
                                 _lastHostAlpha = 0;
                                 ExposeNative.SetLayeredWindowAttributes(_hostHwnd, 0, 0, ExposeNative.LWA_ALPHA);
-                                // Feature A: immediate abort -> hide the curtain instantly.
-                                if (_hasTbCurtain && _tbCurtainHwnd != IntPtr.Zero)
-                                {
-                                    ExposeNative.SetLayeredWindowAttributes(_tbCurtainHwnd, 0, 0, ExposeNative.LWA_ALPHA);
-                                    _lastTbAlpha = 0;
-                                }
+                                ExposeNative.DwmFlush();
+                            }
+                            catch
+                            {
+                            }
+                        }
+
+                        // Feature A: immediate abort -> drop the curtain only AFTER _hostHwnd
+                        // is confirmed at alpha 0 and flushed, via UpdateLayeredWindow (alpha 0),
+                        // never SetLayeredWindowAttributes.
+                        if (_hasTbCurtain && _tbCurtainForm != null && !_tbCurtainForm.IsDisposed && _lastTbAlpha != 0)
+                        {
+                            try
+                            {
+                                _tbCurtainForm.UpdateSlide(_tbCurtainX, _tbCurtainY, 1, 1, 0, 0, 0);
+                                _lastTbAlpha = 0;
                                 ExposeNative.DwmFlush();
                             }
                             catch
@@ -4756,14 +6416,66 @@ namespace WinExposeOverlay
 
             public void ForceCloseImmediate()
             {
+                ForceCloseImmediate(true);
+            }
+
+            public void ForceCloseImmediate(bool sealResamplerIfUnset)
+            {
                 if (_closing) return;
                 _closing = true;
                 _stopAnim = true;
-                _owner.OnSessionClosed(this);
+                long closeSeq = Interlocked.Read(ref _closeResamplerSeq);
+                if (closeSeq < 0 && sealResamplerIfUnset)
+                {
+                    closeSeq = _owner._resampler.CurrentSeq;
+                    Interlocked.Exchange(ref _closeResamplerSeq, closeSeq);
+                }
+                _owner.OnSessionClosed(this, closeSeq);
                 lock (_driveLock)
                 {
                     try { _animWake.Set(); } catch (ObjectDisposedException) { }
                 }
+
+                // Stop watchdog and join _animThread BEFORE changing host alpha or
+                // unregistering thumbnails so _animThread can never overwrite alpha back to 255.
+                StopWatchdogAndJoinAnim();
+
+                if (_chromeForm != null && !_chromeForm.IsDisposed)
+                {
+                    try { _chromeForm.Hide(); } catch { }
+                }
+
+                // Zero and flush _hostHwnd BEFORE hiding/disposing _tbCurtainForm or
+                // unregistering DWM thumbnails so the wallpaper strip cannot flash.
+                lock (_dwmLock)
+                {
+                    if (_hostHwnd != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            _lastHostAlpha = 0;
+                            ExposeNative.SetLayeredWindowAttributes(_hostHwnd, 0, 0, ExposeNative.LWA_ALPHA);
+                            ExposeNative.DwmFlush();
+                        }
+                        catch
+                        {
+                        }
+                    }
+
+                    if (_hasTbCurtain && _tbCurtainForm != null && !_tbCurtainForm.IsDisposed && _lastTbAlpha != 0)
+                    {
+                        try
+                        {
+                            _tbCurtainForm.UpdateSlide(_tbCurtainX, _tbCurtainY, 1, 1, 0, 0, 0);
+                            _lastTbAlpha = 0;
+                            ExposeNative.DwmFlush();
+                        }
+                        catch
+                        {
+                        }
+                    }
+                }
+
                 CleanupResources();
             }
 
@@ -4806,27 +6518,10 @@ namespace WinExposeOverlay
                         catch { }
                         _tbCurtainForm = null;
                     }
-                    if (_tbCurtainDc != IntPtr.Zero)
-                    {
-                        if (_tbCurtainOldBmp != IntPtr.Zero)
-                        {
-                            try { ExposeNative.SelectObject(_tbCurtainDc, _tbCurtainOldBmp); } catch { }
-                            _tbCurtainOldBmp = IntPtr.Zero;
-                        }
-                        if (_tbCurtainBmp != IntPtr.Zero)
-                        {
-                            try { ExposeNative.DeleteObject(_tbCurtainBmp); } catch { }
-                            _tbCurtainBmp = IntPtr.Zero;
-                        }
-                        try { ExposeNative.DeleteDC(_tbCurtainDc); } catch { }
-                        _tbCurtainDc = IntPtr.Zero;
-                    }
                     _tbCurtainHwnd = IntPtr.Zero;
                     _hasTbCurtain = false;
                     _tbCurtainSuppressed = false;
                     _lastTbAlpha = -1;
-                    _lastTbOffX = int.MinValue;
-                    _lastTbOffY = int.MinValue;
 
                     if (_taskbarThumb != IntPtr.Zero)
                     {
@@ -4853,31 +6548,18 @@ namespace WinExposeOverlay
                     _items.Clear();
                 }
 
-                if (_chromeForm != null)
-                {
-                    try
-                    {
-                        _chromeForm.Hide();
-                        _chromeForm.Close();
-                        _chromeForm.Dispose();
-                    }
-                    catch { }
-                    _chromeForm = null;
-                    _chromeHwnd = IntPtr.Zero;
-                }
+                // Reset chrome redraw coalesce + cleared-surface state so a reused session
+                // slot never starts with a stuck in-flight guard or a stale cleared flag.
+                Interlocked.Exchange(ref _chromeRedrawQueued, 0);
+                Interlocked.Exchange(ref _chromeRedrawForce, 0);
+                _chromeBitmapReady = false;
+                _chromeContentDirty = false;
 
-                if (_hostForm != null)
-                {
-                    try
-                    {
-                        _hostForm.Hide();
-                        _hostForm.Close();
-                        _hostForm.Dispose();
-                    }
-                    catch { }
-                    _hostForm = null;
-                    _hostHwnd = IntPtr.Zero;
-                }
+                _owner.ReleaseReusableForms(_hostForm, _chromeForm);
+                _chromeForm = null;
+                _chromeHwnd = IntPtr.Zero;
+                _hostForm = null;
+                _hostHwnd = IntPtr.Zero;
 
                 _headerFont.Dispose();
                 _headerSubFont.Dispose();
@@ -5071,11 +6753,10 @@ namespace WinExposeOverlay
 
         private sealed class ExposeHostForm : Form
         {
-            private readonly OverlaySession _session;
+            private OverlaySession _session;
 
-            public ExposeHostForm(OverlaySession session)
+            public ExposeHostForm(string appTitle)
             {
-                _session = session;
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
@@ -5083,7 +6764,27 @@ namespace WinExposeOverlay
                 TopMost = true;
                 KeyPreview = true;
                 DoubleBuffered = true;
-                Text = session.OwnerAppTitle + " Mission Control";
+                Text = (string.IsNullOrEmpty(appTitle) ? "WinExposeOverlay" : appTitle) + " Mission Control";
+            }
+
+            public void AttachSession(OverlaySession session)
+            {
+                _session = session;
+            }
+
+            public void DetachSession()
+            {
+                _session = null;
+            }
+
+            public void ConfigureForMonitor(int left, int top, int width, int height, string title)
+            {
+                Bounds = new Rectangle(left, top, Math.Max(1, width), Math.Max(1, height));
+                if (!string.IsNullOrEmpty(title))
+                {
+                    Text = title;
+                }
+                Cursor = Cursors.Default;
             }
 
             protected override CreateParams CreateParams
@@ -5096,29 +6797,54 @@ namespace WinExposeOverlay
                 }
             }
 
+            // When the live desktop DWM thumbnail covers the host opaquely, the WinForms
+            // double-buffer back-buffer (a full-screen 32bpp copy, ~49.3 MB at 3840x2160) is
+            // pure overhead: PaintHostBackground early-returns and nothing else paints. Turn
+            // it off in that case to drop the hidden back-buffer allocation and blit.
+            public void SetDesktopThumbDoubleBuffering(bool hasDesktopThumb)
+            {
+                DoubleBuffered = !hasDesktopThumb;
+            }
+
             protected override void OnPaintBackground(PaintEventArgs e)
             {
-                _session.PaintHostBackground(e.Graphics);
+                OverlaySession s = _session;
+                if (s != null)
+                {
+                    s.PaintHostBackground(e.Graphics);
+                }
             }
 
             protected override void OnMouseMove(MouseEventArgs e)
             {
                 base.OnMouseMove(e);
-                _session.OnHostMouseMove(e.Location);
+                OverlaySession s = _session;
+                if (s != null)
+                {
+                    s.OnHostMouseMove(e.Location);
+                }
             }
 
             protected override void OnMouseUp(MouseEventArgs e)
             {
                 base.OnMouseUp(e);
-                _session.OnHostMouseUp(e);
+                OverlaySession s = _session;
+                if (s != null)
+                {
+                    s.OnHostMouseUp(e);
+                }
             }
 
             protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
             {
                 if (keyData == Keys.Escape || keyData == Keys.Enter)
                 {
-                    _session.OnHostKeyDown(keyData);
-                    return true;
+                    OverlaySession s = _session;
+                    if (s != null)
+                    {
+                        s.OnHostKeyDown(keyData);
+                        return true;
+                    }
                 }
                 return base.ProcessCmdKey(ref msg, keyData);
             }
@@ -5126,7 +6852,11 @@ namespace WinExposeOverlay
             protected override void OnDeactivate(EventArgs e)
             {
                 base.OnDeactivate(e);
-                _session.OnHostDeactivate();
+                OverlaySession s = _session;
+                if (s != null)
+                {
+                    s.OnHostDeactivate();
+                }
             }
         }
 
@@ -5141,6 +6871,57 @@ namespace WinExposeOverlay
             private IntPtr _oldObj;
             private Bitmap _bitmap;
 
+            // Zero-raster opacity fade state (see SetOpacityFast). _presentLock serializes
+            // PresentFrame / SetOpacityFast against Dispose so the window handle and the
+            // memory DC can never be torn down mid-present.
+            private readonly object _presentLock = new object();
+            private IntPtr _hwnd;
+            private bool _hasPresentedBitmap;
+            // Guarded by _presentLock. True only while BeginFrame/EndFrame bracket a GDI+
+            // raster pass on the UI thread, so the anim thread's SetOpacityFast bails
+            // instead of racing UpdateLayeredWindow against the half-drawn DIB.
+            private bool _rasterizing;
+            private int _lastPresentedOpacity = -1;
+            private int _lastLeft, _lastTop;
+
+            public int SurfaceWidth { get { return _width; } }
+            public int SurfaceHeight { get { return _height; } }
+
+            public void SetPositionForReuse(int left, int top)
+            {
+                lock (_presentLock)
+                {
+                    _lastLeft = left;
+                    _lastTop = top;
+                }
+                Bounds = new Rectangle(left, top, _width, _height);
+            }
+
+            public bool PrepareForHide()
+            {
+                lock (_presentLock)
+                {
+                    bool ok = true;
+                    _rasterizing = false;
+                    if (_hasPresentedBitmap && _hwnd != IntPtr.Zero && _lastPresentedOpacity != 0)
+                    {
+                        ok = (_memDc != IntPtr.Zero) && SetOpacityFastLocked(0);
+                    }
+                    _hasPresentedBitmap = false;
+                    _lastPresentedOpacity = -1;
+                    return ok;
+                }
+            }
+
+            // Pre-allocated unmanaged helper blocks for UpdateLayeredWindowIndirect, so a
+            // per-frame opacity change writes only the 4-byte BLENDFUNCTION and allocates
+            // zero managed memory. Allocated once in the ctor, freed in Dispose.
+            private IntPtr _ulwDstPtr;
+            private IntPtr _ulwSizePtr;
+            private IntPtr _ulwSrcPtr;
+            private IntPtr _ulwBlendPtr;
+            private IntPtr _ulwDirtyPtr;
+
             public ExposeChromeForm(int left, int top, int width, int height, string appTitle)
             {
                 _width = Math.Max(1, width);
@@ -5153,6 +6934,41 @@ namespace WinExposeOverlay
                 Text = (string.IsNullOrEmpty(appTitle) ? "WinExposeOverlay" : appTitle) + " Mission Control Chrome";
                 Bounds = new Rectangle(left, top, _width, _height);
                 CreateDibSurface();
+                AllocUlwBlocks();
+            }
+
+            private void AllocUlwBlocks()
+            {
+                _ulwDstPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(ExposeNative.POINT)));
+                _ulwSizePtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(ExposeNative.SIZE)));
+                _ulwSrcPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(ExposeNative.POINT)));
+                _ulwBlendPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(ExposeNative.BLENDFUNCTION)));
+                _ulwDirtyPtr = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(ExposeNative.RECT)));
+
+                ExposeNative.POINT src = new ExposeNative.POINT();
+                src.x = 0;
+                src.y = 0;
+                Marshal.StructureToPtr(src, _ulwSrcPtr, false);
+
+                ExposeNative.SIZE sz = new ExposeNative.SIZE();
+                sz.cx = _width;
+                sz.cy = _height;
+                Marshal.StructureToPtr(sz, _ulwSizePtr, false);
+
+                // 1-pixel dirty rect so UpdateLayeredWindowIndirect re-presents the cached
+                // bitmap at the new constant alpha without re-scanning the whole surface.
+                ExposeNative.RECT dirty = new ExposeNative.RECT();
+                dirty.Left = 0;
+                dirty.Top = 0;
+                dirty.Right = 1;
+                dirty.Bottom = 1;
+                Marshal.StructureToPtr(dirty, _ulwDirtyPtr, false);
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                _hwnd = this.Handle;
             }
 
             protected override CreateParams CreateParams
@@ -5201,49 +7017,283 @@ namespace WinExposeOverlay
 
             public Graphics BeginFrame()
             {
-                if (_bitmap == null) return null;
-                Graphics g = Graphics.FromImage(_bitmap);
-                g.Clear(Color.Transparent);
+                lock (_presentLock)
+                {
+                    if (_hwnd == IntPtr.Zero || _bitmap == null) return null;
+                    _rasterizing = true;
+                }
+                Graphics g = null;
+                try
+                {
+                    g = Graphics.FromImage(_bitmap);
+                    g.Clear(Color.Transparent);
+                }
+                catch
+                {
+                    if (g != null)
+                    {
+                        try { g.Dispose(); } catch { }
+                    }
+                    lock (_presentLock) { _rasterizing = false; }
+                    throw;
+                }
                 return g;
             }
 
-            public void PresentFrame(int x, int y, byte opacity)
+            // Dirty-rect raster: returns a Graphics clipped to dirtyRect with that rect cleared
+            // to transparent (SourceCopy), leaving the rest of the cached bitmap intact. The
+            // caller redraws only the elements inside dirtyRect, then presents via
+            // PresentFrameDirty. Returns null when the surface is unavailable.
+            public Graphics BeginFrameDirty(Rectangle dirtyRect)
             {
-                if (_memDc == IntPtr.Zero || !IsHandleCreated) return;
-                ExposeNative.SIZE sz = new ExposeNative.SIZE { cx = _width, cy = _height };
-                ExposeNative.POINT srcPt = new ExposeNative.POINT { x = 0, y = 0 };
-                ExposeNative.POINT dstPt = new ExposeNative.POINT { x = x, y = y };
+                lock (_presentLock)
+                {
+                    if (_hwnd == IntPtr.Zero || _bitmap == null) return null;
+                    _rasterizing = true;
+                }
+                Graphics g = null;
+                try
+                {
+                    g = Graphics.FromImage(_bitmap);
+                    g.SetClip(dirtyRect);
+                    CompositingMode prev = g.CompositingMode;
+                    g.CompositingMode = CompositingMode.SourceCopy;
+                    using (SolidBrush clear = new SolidBrush(Color.Transparent))
+                    {
+                        g.FillRectangle(clear, dirtyRect);
+                    }
+                    g.CompositingMode = prev;
+                }
+                catch
+                {
+                    if (g != null)
+                    {
+                        try { g.Dispose(); } catch { }
+                    }
+                    lock (_presentLock) { _rasterizing = false; }
+                    throw;
+                }
+                return g;
+            }
+
+            // Clears the raster guard so the anim thread's SetOpacityFast can resume
+            // presenting the cached bitmap. Safe to call more than once per frame.
+            public void EndFrame()
+            {
+                lock (_presentLock) { _rasterizing = false; }
+            }
+
+            public bool PresentFrame(int x, int y, byte opacity)
+            {
+                lock (_presentLock)
+                {
+                    _rasterizing = false;
+                    if (_hwnd == IntPtr.Zero || _memDc == IntPtr.Zero) return false;
+                    ExposeNative.SIZE sz = new ExposeNative.SIZE { cx = _width, cy = _height };
+                    ExposeNative.POINT srcPt = new ExposeNative.POINT { x = 0, y = 0 };
+                    ExposeNative.POINT dstPt = new ExposeNative.POINT { x = x, y = y };
+                    ExposeNative.BLENDFUNCTION blend = new ExposeNative.BLENDFUNCTION
+                    {
+                        BlendOp = ExposeNative.AC_SRC_OVER,
+                        BlendFlags = 0,
+                        SourceConstantAlpha = opacity,
+                        AlphaFormat = ExposeNative.AC_SRC_ALPHA
+                    };
+                    bool ok = ExposeNative.UpdateLayeredWindow(_hwnd, IntPtr.Zero, ref dstPt, ref sz, _memDc, ref srcPt, 0, ref blend, ExposeNative.ULW_ALPHA);
+                    if (ok)
+                    {
+                        _hasPresentedBitmap = true;
+                        _lastPresentedOpacity = opacity;
+                        _lastLeft = x;
+                        _lastTop = y;
+                    }
+                    return ok;
+                }
+            }
+
+            // Dirty-rect present: re-uploads ONLY the given dirty rectangle of the cached DIB
+            // (clamped to the surface) at the current opacity via UpdateLayeredWindowIndirect.
+            // Used by hover redraws so a hover change uploads ~2 MB (the affected card band)
+            // instead of the full 49.3 MB surface. Falls back to a full present on failure.
+            public bool PresentFrameDirty(int x, int y, byte opacity, Rectangle dirty)
+            {
+                lock (_presentLock)
+                {
+                    _rasterizing = false;
+                    if (_hwnd == IntPtr.Zero || _memDc == IntPtr.Zero) return false;
+
+                    int dl = dirty.Left;
+                    int dt = dirty.Top;
+                    int dr = dirty.Right;
+                    int db = dirty.Bottom;
+                    if (dl < 0) dl = 0;
+                    if (dt < 0) dt = 0;
+                    if (dr > _width) dr = _width;
+                    if (db > _height) db = _height;
+                    if (dr <= dl || db <= dt)
+                    {
+                        dl = 0; dt = 0; dr = _width; db = _height;
+                    }
+
+                    ExposeNative.POINT dst = new ExposeNative.POINT();
+                    dst.x = x;
+                    dst.y = y;
+                    Marshal.StructureToPtr(dst, _ulwDstPtr, false);
+
+                    ExposeNative.BLENDFUNCTION blend = new ExposeNative.BLENDFUNCTION
+                    {
+                        BlendOp = ExposeNative.AC_SRC_OVER,
+                        BlendFlags = 0,
+                        SourceConstantAlpha = opacity,
+                        AlphaFormat = ExposeNative.AC_SRC_ALPHA
+                    };
+                    Marshal.StructureToPtr(blend, _ulwBlendPtr, false);
+
+                    ExposeNative.RECT dr32 = new ExposeNative.RECT();
+                    dr32.Left = dl;
+                    dr32.Top = dt;
+                    dr32.Right = dr;
+                    dr32.Bottom = db;
+                    Marshal.StructureToPtr(dr32, _ulwDirtyPtr, false);
+
+                    ExposeNative.UPDATELAYEREDWINDOWINFO ulwi = new ExposeNative.UPDATELAYEREDWINDOWINFO();
+                    ulwi.cbSize = Marshal.SizeOf(typeof(ExposeNative.UPDATELAYEREDWINDOWINFO));
+                    ulwi.hdcDst = IntPtr.Zero;
+                    ulwi.pptDst = _ulwDstPtr;
+                    ulwi.psize = _ulwSizePtr;
+                    ulwi.hdcSrc = _memDc;
+                    ulwi.pptSrc = _ulwSrcPtr;
+                    ulwi.crKey = 0;
+                    ulwi.pblend = _ulwBlendPtr;
+                    ulwi.dwFlags = ExposeNative.ULW_ALPHA;
+                    ulwi.prcDirty = _ulwDirtyPtr;
+
+                    bool ok;
+                    try
+                    {
+                        ok = ExposeNative.UpdateLayeredWindowIndirect(_hwnd, ref ulwi);
+                    }
+                    finally
+                    {
+                        // Restore the 1-pixel dirty rect unconditionally so a failed call
+                        // never leaves _ulwDirtyPtr stuck on a larger hover band.
+                        ExposeNative.RECT one = new ExposeNative.RECT();
+                        one.Left = 0; one.Top = 0; one.Right = 1; one.Bottom = 1;
+                        Marshal.StructureToPtr(one, _ulwDirtyPtr, false);
+                    }
+                    if (ok)
+                    {
+                        _hasPresentedBitmap = true;
+                        _lastPresentedOpacity = opacity;
+                        _lastLeft = x;
+                        _lastTop = y;
+                    }
+                    return ok;
+                }
+            }
+
+            // Zero-raster opacity change: re-presents the already-rendered chrome bitmap at a
+            // new constant alpha via UpdateLayeredWindowIndirect (1-pixel dirty rect, no GDI+
+            // clear or re-draw). Falls back to UpdateLayeredWindow if the indirect call fails.
+            // Returns false if no bitmap has been presented yet (caller should do a full render).
+            public bool SetOpacityFast(byte opacity)
+            {
+                lock (_presentLock)
+                {
+                    if (_hwnd == IntPtr.Zero || _memDc == IntPtr.Zero || !_hasPresentedBitmap || _rasterizing)
+                    {
+                        return false;
+                    }
+                    if (opacity == _lastPresentedOpacity)
+                    {
+                        return true;
+                    }
+                    return SetOpacityFastLocked(opacity);
+                }
+            }
+
+            private bool SetOpacityFastLocked(byte opacity)
+            {
+                ExposeNative.POINT dst = new ExposeNative.POINT();
+                dst.x = _lastLeft;
+                dst.y = _lastTop;
+                Marshal.StructureToPtr(dst, _ulwDstPtr, false);
+
                 ExposeNative.BLENDFUNCTION blend = new ExposeNative.BLENDFUNCTION
                 {
-                    BlendOp = 0,
+                    BlendOp = ExposeNative.AC_SRC_OVER,
                     BlendFlags = 0,
                     SourceConstantAlpha = opacity,
-                    AlphaFormat = 1
+                    AlphaFormat = ExposeNative.AC_SRC_ALPHA
                 };
-                ExposeNative.UpdateLayeredWindow(Handle, IntPtr.Zero, ref dstPt, ref sz, _memDc, ref srcPt, 0, ref blend, ExposeNative.ULW_ALPHA);
+                Marshal.StructureToPtr(blend, _ulwBlendPtr, false);
+
+                ExposeNative.UPDATELAYEREDWINDOWINFO ulwi = new ExposeNative.UPDATELAYEREDWINDOWINFO();
+                ulwi.cbSize = Marshal.SizeOf(typeof(ExposeNative.UPDATELAYEREDWINDOWINFO));
+                ulwi.hdcDst = IntPtr.Zero;
+                ulwi.pptDst = _ulwDstPtr;
+                ulwi.psize = _ulwSizePtr;
+                ulwi.hdcSrc = _memDc;
+                ulwi.pptSrc = _ulwSrcPtr;
+                ulwi.crKey = 0;
+                ulwi.pblend = _ulwBlendPtr;
+                ulwi.dwFlags = ExposeNative.ULW_ALPHA;
+                ulwi.prcDirty = _ulwDirtyPtr;
+
+                bool ok = ExposeNative.UpdateLayeredWindowIndirect(_hwnd, ref ulwi);
+                if (!ok)
+                {
+                    // Documented fallback: plain UpdateLayeredWindow still re-presents the
+                    // cached _memDc bitmap at the new alpha with zero GDI+ re-raster.
+                    ExposeNative.SIZE sz = new ExposeNative.SIZE { cx = _width, cy = _height };
+                    ExposeNative.POINT srcPt = new ExposeNative.POINT { x = 0, y = 0 };
+                    ExposeNative.POINT dstPt = new ExposeNative.POINT { x = _lastLeft, y = _lastTop };
+                    ExposeNative.BLENDFUNCTION fb = blend;
+                    ok = ExposeNative.UpdateLayeredWindow(_hwnd, IntPtr.Zero, ref dstPt, ref sz, _memDc, ref srcPt, 0, ref fb, ExposeNative.ULW_ALPHA);
+                }
+                if (ok)
+                {
+                    _lastPresentedOpacity = opacity;
+                    return true;
+                }
+                return false;
             }
 
             protected override void Dispose(bool disposing)
             {
-                if (_bitmap != null)
+                lock (_presentLock)
                 {
-                    _bitmap.Dispose();
-                    _bitmap = null;
-                }
-                if (_memDc != IntPtr.Zero)
-                {
-                    if (_oldObj != IntPtr.Zero)
+                    // Stop any concurrent present FIRST, before the GDI/DIB and helper
+                    // pointers are released.
+                    _hwnd = IntPtr.Zero;
+                    _hasPresentedBitmap = false;
+                    _lastPresentedOpacity = -1;
+
+                    if (_bitmap != null)
                     {
-                        ExposeNative.SelectObject(_memDc, _oldObj);
-                        _oldObj = IntPtr.Zero;
+                        _bitmap.Dispose();
+                        _bitmap = null;
                     }
-                    ExposeNative.DeleteDC(_memDc);
-                    _memDc = IntPtr.Zero;
-                }
-                if (_dib != IntPtr.Zero)
-                {
-                    ExposeNative.DeleteObject(_dib);
-                    _dib = IntPtr.Zero;
+                    if (_memDc != IntPtr.Zero)
+                    {
+                        if (_oldObj != IntPtr.Zero)
+                        {
+                            ExposeNative.SelectObject(_memDc, _oldObj);
+                            _oldObj = IntPtr.Zero;
+                        }
+                        ExposeNative.DeleteDC(_memDc);
+                        _memDc = IntPtr.Zero;
+                    }
+                    if (_dib != IntPtr.Zero)
+                    {
+                        ExposeNative.DeleteObject(_dib);
+                        _dib = IntPtr.Zero;
+                    }
+                    if (_ulwDstPtr != IntPtr.Zero) { Marshal.FreeHGlobal(_ulwDstPtr); _ulwDstPtr = IntPtr.Zero; }
+                    if (_ulwSizePtr != IntPtr.Zero) { Marshal.FreeHGlobal(_ulwSizePtr); _ulwSizePtr = IntPtr.Zero; }
+                    if (_ulwSrcPtr != IntPtr.Zero) { Marshal.FreeHGlobal(_ulwSrcPtr); _ulwSrcPtr = IntPtr.Zero; }
+                    if (_ulwBlendPtr != IntPtr.Zero) { Marshal.FreeHGlobal(_ulwBlendPtr); _ulwBlendPtr = IntPtr.Zero; }
+                    if (_ulwDirtyPtr != IntPtr.Zero) { Marshal.FreeHGlobal(_ulwDirtyPtr); _ulwDirtyPtr = IntPtr.Zero; }
                 }
                 base.Dispose(disposing);
             }
@@ -5254,21 +7304,56 @@ namespace WinExposeOverlay
         // Tiny borderless layered window that paints the real composited (Acrylic) taskbar
         // strip captured via BitBlt, so the taskbar blur is preserved and slides out smoothly
         // instead of being stripped the instant DwmRegisterThumbnail targets Shell_TrayWnd.
+        // Layered taskbar curtain backed by a top-down 32bpp premultiplied-ARGB DIBSection,
+        // the same proven pattern as ExposeChromeForm. The captured taskbar strip is blitted
+        // into the DIB once and every pixel's alpha byte is forced to 0xFF so AC_SRC_ALPHA
+        // renders the strip pixel-exact and fully opaque. UpdateSlide() moves/clips/fades the
+        // curtain through UpdateLayeredWindow only; SetLayeredWindowAttributes and async
+        // SetWindowPos slides are never used on this window.
         private sealed class TbCurtainForm : Form
         {
             private readonly OverlaySession _session;
+            private readonly int _width;
+            private readonly int _height;
+            private bool _ulwErrorLogged;
+            private IntPtr _memDc;
+            private IntPtr _dib;
+            private IntPtr _oldObj;
+            private IntPtr _bits;
+            // True single-monitor (or no monitor borders the docked taskbar edge). When set,
+            // the curtain can slide by pure screen position via a zero-byte UpdateLayeredWindow
+            // move (hdcSrc == NULL) instead of re-uploading a clipped DIB band each frame.
+            private bool _canZeroByteMove;
+            // Cached window handle so UpdateSlide never touches the Handle property or
+            // IsHandleCreated off the UI thread. Set on the UI thread in OnHandleCreated
+            // and cleared in Dispose before the DC/DIB are released.
+            private IntPtr _hwnd;
 
-            public TbCurtainForm(OverlaySession session, int width, int height)
+            // Last presented layered-window state, so redundant UpdateLayeredWindow calls
+            // (identical geometry + alpha) are skipped.
+            private int _lastX = int.MinValue;
+            private int _lastY = int.MinValue;
+            private int _lastW = int.MinValue;
+            private int _lastH = int.MinValue;
+            private int _lastSrcX = int.MinValue;
+            private int _lastSrcY = int.MinValue;
+            private int _lastAlpha = -1;
+
+            // Builds the DIB directly from pre-captured top-down 32bpp BGRA pixels (alpha
+            // already 0xFF), so opening never performs a blocking on-thread CAPTUREBLT.
+            public TbCurtainForm(OverlaySession session, int width, int height, int[] pixels)
             {
                 _session = session;
+                _width = Math.Max(1, width);
+                _height = Math.Max(1, height);
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
                 AutoScaleMode = AutoScaleMode.None;
                 TopMost = true;
-                DoubleBuffered = true;
                 Text = session.OwnerAppTitle + " Taskbar Curtain";
-                ClientSize = new Size(Math.Max(1, width), Math.Max(1, height));
+                ClientSize = new Size(_width, _height);
+                CreateDibSurfaceFromPixels(pixels);
             }
 
             protected override CreateParams CreateParams
@@ -5292,20 +7377,191 @@ namespace WinExposeOverlay
 
             protected override void OnPaintBackground(PaintEventArgs e)
             {
-                // Suppress default erase so the BitBlt in OnPaint never flickers.
+                // Layered window: all pixels come from UpdateLayeredWindow, never WM_PAINT.
             }
 
-            protected override void OnPaint(PaintEventArgs e)
+            protected override void OnHandleCreated(EventArgs e)
             {
-                IntPtr destDc = e.Graphics.GetHdc();
-                try
+                base.OnHandleCreated(e);
+                // Cache the handle on the UI thread so UpdateSlide can present the curtain
+                // without any cross-thread Handle / IsHandleCreated access.
+                _hwnd = this.Handle;
+            }
+
+            // True while the DIB-backed memory surface is fully built and presentable.
+            public bool IsSurfaceValid
+            {
+                get { return _memDc != IntPtr.Zero && _dib != IntPtr.Zero && _bits != IntPtr.Zero; }
+            }
+
+            // Builds the DIB surface from a pre-captured pixel buffer (no BitBlt / CAPTUREBLT).
+            private void CreateDibSurfaceFromPixels(int[] pixels)
+            {
+                ExposeNative.BITMAPINFOHEADER bmi = new ExposeNative.BITMAPINFOHEADER();
+                bmi.biSize = Marshal.SizeOf(typeof(ExposeNative.BITMAPINFOHEADER));
+                bmi.biWidth = _width;
+                bmi.biHeight = -_height; // top-down
+                bmi.biPlanes = 1;
+                bmi.biBitCount = 32;
+                bmi.biCompression = 0;
+
+                _dib = ExposeNative.CreateDIBSection(IntPtr.Zero, ref bmi, 0, out _bits, IntPtr.Zero, 0);
+                if (_dib == IntPtr.Zero || _bits == IntPtr.Zero)
                 {
-                    _session.PaintTbCurtain(destDc);
+                    _dib = IntPtr.Zero;
+                    _bits = IntPtr.Zero;
+                    return;
                 }
-                finally
+                _memDc = ExposeNative.CreateCompatibleDC(IntPtr.Zero);
+                if (_memDc == IntPtr.Zero)
                 {
-                    e.Graphics.ReleaseHdc(destDc);
+                    ExposeNative.DeleteObject(_dib);
+                    _dib = IntPtr.Zero;
+                    _bits = IntPtr.Zero;
+                    return;
                 }
+                _oldObj = ExposeNative.SelectObject(_memDc, _dib);
+
+                int count = _width * _height;
+                if (pixels != null && pixels.Length >= count)
+                {
+                    Marshal.Copy(pixels, 0, _bits, count);
+                }
+                else
+                {
+                    // Abnormal fallback only: force every pixel opaque using a local buffer so
+                    // normal opens (which already carry 0xFF alpha) avoid any LOH round-trip.
+                    ForceOpaqueAlpha(count);
+                }
+            }
+
+            private void ForceOpaqueAlpha(int count)
+            {
+                if (_bits == IntPtr.Zero || count <= 0) return;
+                // 32bpp top-down BGRA: force every pixel's high (alpha) byte to 0xFF.
+                int[] pixels = new int[count];
+                Marshal.Copy(_bits, pixels, 0, count);
+                for (int i = 0; i < count; i++)
+                {
+                    pixels[i] |= unchecked((int)0xFF000000);
+                }
+                Marshal.Copy(pixels, 0, _bits, count);
+            }
+
+            // Marks whether this curtain can use the zero-byte move path (no adjacent monitor
+            // borders the docked taskbar edge, so the full-height strip can slide off-screen
+            // by pure window position without any multi-monitor bleed).
+            public void SetCanZeroByteMove(bool canMove)
+            {
+                _canZeroByteMove = canMove;
+            }
+
+            public bool CanZeroByteMove
+            {
+                get { return _canZeroByteMove; }
+            }
+
+            // Zero-byte move: slide the already-presented full-height curtain to a new screen
+            // position WITHOUT re-uploading any pixels. Passes hdcSrc == NULL, psize == NULL,
+            // pptSrc == NULL, pblend == NULL and dwFlags == 0 to UpdateLayeredWindow, so the
+            // window content is unchanged and only pptDst is applied (0 bytes uploaded/frame).
+            // Returns false when the full strip is not currently presented (caller should fall
+            // back to the clipped UpdateSlide path).
+            public bool MoveOnly(int screenX, int screenY)
+            {
+                if (_memDc == IntPtr.Zero || _hwnd == IntPtr.Zero) return false;
+                // The full strip must already be presented at full size/alpha for a content-
+                // preserving move to be correct.
+                if (_lastW != _width || _lastH != _height || _lastAlpha != 255) return false;
+                if (screenX == _lastX && screenY == _lastY) return true;
+                ExposeNative.POINT dstPt = new ExposeNative.POINT { x = screenX, y = screenY };
+                bool ok = ExposeNative.UpdateLayeredWindowMove(
+                    _hwnd,
+                    IntPtr.Zero,
+                    ref dstPt,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    IntPtr.Zero,
+                    0,
+                    IntPtr.Zero,
+                    0);
+                if (ok)
+                {
+                    _lastX = screenX;
+                    _lastY = screenY;
+                }
+                return ok;
+            }
+
+            // Presents the curtain via UpdateLayeredWindow at the given screen position,
+            // visible size, source offset, and constant alpha. Skips redundant calls.
+            public void UpdateSlide(int screenX, int screenY, int visW, int visH, int srcOffX, int srcOffY, byte alpha)
+            {
+                if (_memDc == IntPtr.Zero || _hwnd == IntPtr.Zero) return;
+                if (visW <= 0) visW = 1;
+                if (visH <= 0) visH = 1;
+                if (screenX == _lastX && screenY == _lastY && visW == _lastW && visH == _lastH
+                    && srcOffX == _lastSrcX && srcOffY == _lastSrcY && alpha == _lastAlpha)
+                {
+                    return;
+                }
+                ExposeNative.SIZE sz = new ExposeNative.SIZE { cx = visW, cy = visH };
+                ExposeNative.POINT srcPt = new ExposeNative.POINT { x = srcOffX, y = srcOffY };
+                ExposeNative.POINT dstPt = new ExposeNative.POINT { x = screenX, y = screenY };
+                ExposeNative.BLENDFUNCTION blend = new ExposeNative.BLENDFUNCTION
+                {
+                    BlendOp = 0,            // AC_SRC_OVER
+                    BlendFlags = 0,
+                    SourceConstantAlpha = alpha,
+                    AlphaFormat = 1         // AC_SRC_ALPHA
+                };
+                bool ok = ExposeNative.UpdateLayeredWindow(_hwnd, IntPtr.Zero, ref dstPt, ref sz, _memDc, ref srcPt, 0, ref blend, ExposeNative.ULW_ALPHA);
+                if (!ok)
+                {
+                    if (!_ulwErrorLogged)
+                    {
+                        _ulwErrorLogged = true;
+                        int err = Marshal.GetLastWin32Error();
+                        if (_session != null)
+                        {
+                            _session.LogMessage(string.Format(
+                                "ExposeOverlay: TbCurtainForm.UpdateLayeredWindow failed (err={0}, pos={1},{2}, size={3}x{4}, alpha={5})",
+                                err, screenX, screenY, visW, visH, alpha));
+                        }
+                    }
+                    return;
+                }
+                _lastX = screenX;
+                _lastY = screenY;
+                _lastW = visW;
+                _lastH = visH;
+                _lastSrcX = srcOffX;
+                _lastSrcY = srcOffY;
+                _lastAlpha = alpha;
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                // Clear the cached handle first so any late UpdateSlide bails before the
+                // DC/DIB are released.
+                _hwnd = IntPtr.Zero;
+                if (_memDc != IntPtr.Zero)
+                {
+                    if (_oldObj != IntPtr.Zero)
+                    {
+                        ExposeNative.SelectObject(_memDc, _oldObj);
+                        _oldObj = IntPtr.Zero;
+                    }
+                    ExposeNative.DeleteDC(_memDc);
+                    _memDc = IntPtr.Zero;
+                }
+                if (_dib != IntPtr.Zero)
+                {
+                    ExposeNative.DeleteObject(_dib);
+                    _dib = IntPtr.Zero;
+                }
+                _bits = IntPtr.Zero;
+                base.Dispose(disposing);
             }
         }
 
@@ -5313,6 +7569,21 @@ namespace WinExposeOverlay
 
         private static class ExposeNative
         {
+            // Multimedia Class Scheduler Service + high-resolution timer (opt-in, degrade
+            // gracefully if the OS lacks them). Scoped to the live animation lifetime only.
+            [DllImport("avrt.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+            public static extern IntPtr AvSetMmThreadCharacteristicsW(string taskName, ref uint taskIndex);
+
+            [DllImport("avrt.dll", SetLastError = true)]
+            [return: MarshalAs(UnmanagedType.Bool)]
+            public static extern bool AvRevertMmThreadCharacteristics(IntPtr avrtHandle);
+
+            [DllImport("winmm.dll")]
+            public static extern uint timeBeginPeriod(uint uPeriod);
+
+            [DllImport("winmm.dll")]
+            public static extern uint timeEndPeriod(uint uPeriod);
+
             public const int GWL_EXSTYLE = -20;
             public const int WS_EX_TRANSPARENT = 0x00000020;
             public const int WS_EX_TOOLWINDOW = 0x00000080;
@@ -5323,6 +7594,8 @@ namespace WinExposeOverlay
 
             public const uint LWA_ALPHA = 2;
             public const uint ULW_ALPHA = 2;
+            public const byte AC_SRC_OVER = 0;
+            public const byte AC_SRC_ALPHA = 1;
 
             public const uint GW_OWNER = 4;
             public const int SW_RESTORE = 9;
@@ -5366,6 +7639,7 @@ namespace WinExposeOverlay
             public const int ICON_SMALL2 = 2;
             public const int GCLP_HICON = -14;
             public const int GCLP_HICONSM = -34;
+            public const int GWLP_HWNDPARENT = -8;
             public const uint SMTO_ABORTIFHUNG = 0x0002;
 
             public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
@@ -5402,6 +7676,76 @@ namespace WinExposeOverlay
                 public byte BlendFlags;
                 public byte SourceConstantAlpha;
                 public byte AlphaFormat;
+            }
+
+            // UPDATELAYEREDWINDOWINFO (Win32, x64 = 80 bytes). The POINT/SIZE/BLENDFUNCTION/RECT
+            // members are passed as pre-pinned unmanaged pointers (IntPtr) so the ChromeForm
+            // allocates them once and writes only the 4-byte BLENDFUNCTION on an opacity change:
+            // zero per-frame managed allocation and the exact native ABI layout.
+            [StructLayout(LayoutKind.Sequential)]
+            public struct UPDATELAYEREDWINDOWINFO
+            {
+                public int cbSize;
+                public IntPtr hdcDst;
+                public IntPtr pptDst;
+                public IntPtr psize;
+                public IntPtr hdcSrc;
+                public IntPtr pptSrc;
+                public uint crKey;
+                public IntPtr pblend;
+                public uint dwFlags;
+                public IntPtr prcDirty;
+            }
+
+            // dwmapi.h wraps DWM_TIMING_INFO in <pshpack1.h> (Pack = 1). Field widths follow
+            // the documented layout: cbSize is UINT32 (4B); UNSIGNED_RATIO is two UINT32 (8B);
+            // QPC_TIME and DWM_FRAME_COUNT are ULONGLONG (8B); plain UINT fields are 4B.
+            // cbSize must be set to Marshal.SizeOf(typeof(DWM_TIMING_INFO)) before the call.
+            [StructLayout(LayoutKind.Sequential, Pack = 1)]
+            public struct DWM_TIMING_INFO
+            {
+                public int cbSize;
+                public uint rateRefreshNumerator;
+                public uint rateRefreshDenominator;
+                public ulong qpcRefreshPeriod;
+                public uint rateComposeNumerator;
+                public uint rateComposeDenominator;
+                public ulong qpcVBlank;
+                public ulong cRefresh;
+                public uint cDXRefresh;
+                public ulong qpcCompose;
+                public ulong cFrame;
+                public uint cDXPresent;
+                public ulong cRefreshFrame;
+                public ulong cFrameSubmitted;
+                public uint cDXPresentSubmitted;
+                public ulong cFrameConfirmed;
+                public uint cDXPresentConfirmed;
+                public ulong cRefreshConfirmed;
+                public uint cDXRefreshConfirmed;
+                public ulong cFramesLate;
+                public uint cFramesOutstanding;
+                public ulong cFrameDisplayed;
+                public ulong qpcFrameDisplayed;
+                public ulong cRefreshFrameDisplayed;
+                public ulong cFrameComplete;
+                public ulong qpcFrameComplete;
+                public ulong cFramePending;
+                public ulong qpcFramePending;
+                public ulong cFramesDisplayed;
+                public ulong cFramesComplete;
+                public ulong cFramesPending;
+                public ulong cFramesAvailable;
+                public ulong cFramesDropped;
+                public ulong cFramesMissed;
+                public ulong cRefreshNextDisplayed;
+                public ulong cRefreshNextPresented;
+                public ulong cRefreshesDisplayed;
+                public ulong cRefreshesPresented;
+                public ulong cRefreshStarted;
+                public ulong cPixelsReceived;
+                public ulong cPixelsDrawn;
+                public ulong cBuffersEmpty;
             }
 
             [StructLayout(LayoutKind.Sequential)]
@@ -5547,6 +7891,12 @@ namespace WinExposeOverlay
             [DllImport("dwmapi.dll")]
             public static extern int DwmFlush();
 
+            [DllImport("dwmapi.dll")]
+            public static extern int DwmGetCompositionTimingInfo(IntPtr hwnd, ref DWM_TIMING_INFO pTimingInfo);
+
+            [DllImport("dwmapi.dll")]
+            public static extern int DwmIsCompositionEnabled([MarshalAs(UnmanagedType.Bool)] out bool pfEnabled);
+
             [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")]
             public static extern int DwmGetWindowAttributeInt(IntPtr hwnd, int attr, out int value, int size);
 
@@ -5622,7 +7972,7 @@ namespace WinExposeOverlay
             [DllImport("user32.dll")]
             public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
-            [DllImport("user32.dll")]
+            [DllImport("user32.dll", SetLastError = true)]
             public static extern bool UpdateLayeredWindow(
                 IntPtr hwnd,
                 IntPtr hdcDst,
@@ -5633,6 +7983,24 @@ namespace WinExposeOverlay
                 uint crKey,
                 ref BLENDFUNCTION pblend,
                 uint dwFlags);
+
+            // Zero-copy move overload: with hdcSrc == NULL, psize == NULL, pptSrc == NULL,
+            // pblend == NULL and dwFlags == 0, the window content is unchanged and only the
+            // screen position (pptDst) is applied, so no bitmap bytes are uploaded per frame.
+            [DllImport("user32.dll", EntryPoint = "UpdateLayeredWindow")]
+            public static extern bool UpdateLayeredWindowMove(
+                IntPtr hwnd,
+                IntPtr hdcDst,
+                ref POINT pptDst,
+                IntPtr psize,
+                IntPtr hdcSrc,
+                IntPtr pptSrc,
+                uint crKey,
+                IntPtr pblend,
+                uint dwFlags);
+
+            [DllImport("user32.dll", SetLastError = true)]
+            public static extern bool UpdateLayeredWindowIndirect(IntPtr hwnd, ref UPDATELAYEREDWINDOWINFO pULWInfo);
 
             [DllImport("user32.dll")]
             public static extern bool GetCursorPos(out POINT lpPoint);
@@ -5671,6 +8039,9 @@ namespace WinExposeOverlay
             [DllImport("user32.dll", EntryPoint = "GetClassLongPtrW")]
             public static extern IntPtr GetClassLongPtr(IntPtr hWnd, int nIndex);
 
+            [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+            public static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
             [DllImport("user32.dll", CharSet = CharSet.Unicode)]
             public static extern bool SystemParametersInfo(uint uiAction, uint uiParam, StringBuilder pvParam, uint fWinIni);
 
@@ -5703,9 +8074,6 @@ namespace WinExposeOverlay
 
             [DllImport("gdi32.dll")]
             public static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int rop);
-
-            [DllImport("gdi32.dll")]
-            public static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int cx, int cy);
 
             [DllImport("gdi32.dll")]
             public static extern IntPtr CreateCompatibleDC(IntPtr hdc);
